@@ -714,7 +714,7 @@ index 259b591..3da0ae6 100644
    return Sys::ok(static_cast<uint64_t>(fd));
  }
 diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
-index b4da9a3..123b2bb 100644
+index b4da9a3..4a47284 100644
 --- a/kernel/bsd_net.cpp
 +++ b/kernel/bsd_net.cpp
 @@ -1,6 +1,12 @@
@@ -747,17 +747,19 @@ index b4da9a3..123b2bb 100644
  bool net_lo_reconnect(int fd);
  bool net_ctl_fd(int fd);
  bool local_dgram(int fd);
-@@ -272,6 +282,9 @@ struct IcmpState {
+@@ -272,6 +282,11 @@ struct IcmpState {
  };
  
  struct SocketMeta {
 +#ifdef IDROID_USERNET
++  std::shared_ptr<const usernet::FlowSelector> selector;
++  bool connection_idle=false;
 +  usernet::Delegate delegate{};  // protected by g_meta_lock, shared by dup
 +#endif
    std::atomic<uint8_t> recv_cmsg_mask{0};
    std::atomic<uint8_t> reuse_mask{0};
    std::atomic<bool> is_icmp_v4{false};
-@@ -1132,6 +1145,9 @@ Sys open_route_socket(int type) {
+@@ -1132,6 +1147,9 @@ Sys open_route_socket(int type) {
    set_local_dgram(fd, true);
    meta_install_fresh(fd, false);
    g_has_routes = true;
@@ -767,7 +769,7 @@ index b4da9a3..123b2bb 100644
    return Sys::ok(fd);
  }
  
-@@ -1178,10 +1194,28 @@ void ctl_register(int fd, int peer) {
+@@ -1178,10 +1196,28 @@ void ctl_register(int fd, int peer) {
    g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
  }
  
@@ -797,7 +799,7 @@ index b4da9a3..123b2bb 100644
        s.ctl_id = ctl_id;
        if (ctl_id == kNstatCtlId) {
          int buf = 512 * 1024;
-@@ -1189,9 +1223,10 @@ void ctl_connect(int fd, uint32_t ctl_id) {
+@@ -1189,9 +1225,10 @@ void ctl_connect(int fd, uint32_t ctl_id) {
          setsockopt(s.peer, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
          g_has_nstat.store(true, std::memory_order_release);
        }
@@ -809,11 +811,17 @@ index b4da9a3..123b2bb 100644
  }
  
  void ctl_close(int fd) {
-@@ -1714,6 +1749,14 @@ bool check_tcp_unconnected(int fd) {
+@@ -1714,6 +1751,20 @@ bool check_tcp_unconnected(int fd) {
    return false;
  }
  
 +#ifdef IDROID_USERNET
++usernet::FlowSelector socket_selector(int fd) {
++  auto meta=socket_meta(fd,false);
++  if (!meta) return {};
++  std::lock_guard<std::mutex> hold(g_meta_lock);
++  return meta->selector?*meta->selector:usernet::FlowSelector{};
++}
 +usernet::Delegate socket_delegate(int fd) {
 +  auto meta=socket_meta(fd,false);
 +  if (!meta) return {};
@@ -824,7 +832,7 @@ index b4da9a3..123b2bb 100644
  struct SocketSendMode {
    int host_flags = 0;
    bool suppress_sigpipe = false;
-@@ -3399,14 +3442,49 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3399,14 +3450,49 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
        return Sys::fail(e);
      } else {
        bool done;
@@ -841,14 +849,14 @@ index b4da9a3..123b2bb 100644
 +      ) {
 +        if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
 +      }
-     }
--    msg.msg_name = peer.ptr();
--    msg.msg_namelen = peer.len;
++    }
 +    if (h.name) {
 +      msg.msg_name = peer.ptr();
 +      msg.msg_namelen = peer.len;
-+    }
-+  }
+     }
+-    msg.msg_name = peer.ptr();
+-    msg.msg_namelen = peer.len;
+   }
 +#ifdef IDROID_USERNET
 +  if (unsigned limit=usernet::multi_limit(fd)) {
 +    if (!receive && h.control_len) return Sys::fail(d::err(EOPNOTSUPP));
@@ -867,7 +875,7 @@ index b4da9a3..123b2bb 100644
 +    h.control_len=0;h.flags=truncated?0x10u:0;
 +    if (!copy_out(addr,&h,sizeof h)) return Sys::fail(d::EFAULT_);
 +    return host(result);
-   }
++  }
 +#endif
    std::vector<uint8_t> control;
    if (!receive) {
@@ -878,7 +886,7 @@ index b4da9a3..123b2bb 100644
        std::vector<uint8_t> flat;
        for (int32_t i = 0; i < h.count; ++i) {
          if (iovs[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
-@@ -3417,6 +3495,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3417,6 +3503,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
              return Sys::fail(d::EFAULT_);
          }
        }
@@ -886,7 +894,7 @@ index b4da9a3..123b2bb 100644
        return net_ctl_write(fd, flat.data(), flat.size());
      }
      if (is_icmp_v4_fd(fd)) {
-@@ -3604,6 +3683,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3604,6 +3691,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
    };
    if (h.name) {
      peer.len = msg.msg_namelen;
@@ -897,7 +905,7 @@ index b4da9a3..123b2bb 100644
      if (!peer.write(h.name, &h.name_len)) {
        close_raw_rights();
        return Sys::fail(d::EFAULT_);
-@@ -3629,6 +3712,12 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3629,6 +3720,12 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
    } else {
      h.control_len = 0;
    }
@@ -910,7 +918,7 @@ index b4da9a3..123b2bb 100644
    h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
              ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
              ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u) |
-@@ -3731,7 +3820,13 @@ Sys open_socket(int domain, int type, int protocol) {
+@@ -3731,7 +3828,13 @@ Sys open_socket(int domain, int type, int protocol) {
    if (domain == 32 && protocol == 2) {
      // Keep the other end of the inert kernel control socket outside the guest's fd range.
      int pair[2];
@@ -925,13 +933,22 @@ index b4da9a3..123b2bb 100644
      int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
      close(pair[1]);
      if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
-@@ -3872,6 +3967,22 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
+@@ -3871,7 +3974,30 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
+   return bad;
  }
  
- Sys connect_socket(int fd, Address& dst) {
+-Sys connect_socket(int fd, Address& dst) {
++Sys connect_socket(int fd, Address& dst
 +#ifdef IDROID_USERNET
++                   , const usernet::Interface* scope=nullptr
++#endif
++                   ) {
++#ifdef IDROID_USERNET
++  auto selector=socket_selector(fd);
++  if ((scope || selector.unit) && lo_routed(dst)) return Sys::fail(d::err(ENETUNREACH));
 +  if (!lo_routed(dst)) {
-+    int redirected=usernet::redirect(fd,dst.storage,false,is_multipath_fd(fd),socket_delegate(fd));
++    int redirected=usernet::redirect(fd,dst.storage,false,is_multipath_fd(fd),socket_delegate(fd),scope,selector);
++    if ((scope || selector.unit) && redirected<0) return Sys::fail(d::err(ENETUNREACH));
 +    if (redirected>=0) {
 +      if (redirected==EINPROGRESS) {
 +        set_tcp_unconnected(fd,false);
@@ -948,7 +965,7 @@ index b4da9a3..123b2bb 100644
    if (int e = route_carplay(fd, dst)) {
      kevent::socket_ready(fd);
      return Sys::fail(e);
-@@ -3936,6 +4047,10 @@ Sys option_result(const uint64_t* a, const T& value) {
+@@ -3936,6 +4062,10 @@ Sys option_result(const uint64_t* a, const T& value) {
  Sys socket_error(int fd, const uint64_t* a) {
    socklen_t n = 0;
    if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
@@ -959,7 +976,7 @@ index b4da9a3..123b2bb 100644
    int value = 0;
    socklen_t size = sizeof value;
    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-@@ -3953,8 +4068,13 @@ Sys queued_bytes(int fd, const uint64_t* a, bool read) {
+@@ -3953,8 +4083,13 @@ Sys queued_bytes(int fd, const uint64_t* a, bool read) {
      socklen_t n = sizeof listening;
      if (error != EINVAL || getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &n) || !listening)
        return Sys::fail(d::err(error));
@@ -974,7 +991,7 @@ index b4da9a3..123b2bb 100644
    return option_result(a, bytes);
  }
 
-@@ -4417,6 +4537,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4417,6 +4552,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      }
      return Sys::ok();
    }
@@ -1008,7 +1025,7 @@ index b4da9a3..123b2bb 100644
    // Local (AF_UNIX) peer identity options: Darwin SOL_LOCAL (0) LOCAL_PEERCRED (1),
    // LOCAL_PEERPID (2), LOCAL_PEEREPID (3), LOCAL_PEERTOKEN (6). Exclude emulated
    // AF_ROUTE and lo_convert loopback sockets, which share AF_UNIX on the host.
-@@ -4430,6 +4577,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4430,6 +4592,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
    // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
    // such as libuv use it to decide how those descriptors carry stdio.
    const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
@@ -1029,7 +1046,7 @@ index b4da9a3..123b2bb 100644
    const bool route_type = type_query && net_route_fd(fd);
    // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
    // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0; SwiftNIO
-@@ -4448,6 +4609,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4448,6 +4624,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
      if (setsockopt(fd, SOL_SOCKET, lopt, &value, sizeof value) < 0)
        return Sys::fail(d::err(errno));
@@ -1039,11 +1056,44 @@ index b4da9a3..123b2bb 100644
      return Sys::ok();
    }
    // Local sockets also have real send/receive deadlines, SO_ERROR, readable data, and SO_NOSIGPIPE.
-@@ -4509,6 +4673,40 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4509,6 +4688,73 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      constexpr int kSoTrafficMgtBackground = 0x1105;
      constexpr int kSoDelegated = 0x1107;
      constexpr int kSoDelegatedUuid = 0x1108;
 +#ifdef IDROID_USERNET
++    if (opt==0x1106 && !get) { // SO_FLOW_DIVERT_TOKEN
++      if (domain!=AF_INET && domain!=AF_INET6) return Sys::fail(d::EINVAL_);
++      int type=0;
++      socklen_t length=sizeof type;
++      if (getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&length)) return Sys::fail(d::err(errno));
++      if (type!=SOCK_STREAM) return Sys::fail(d::ENOPROTOOPT_);
++      if (!a[4] || a[4]>1024) return Sys::fail(d::EINVAL_);
++      usernet::Packet bytes(a[4]);
++      if (!copy_in(bytes.data(),a[3],bytes.size())) return Sys::fail(d::EFAULT_);
++      auto value=std::make_shared<usernet::FlowSelector>();
++      if (int e=usernet::flow_selector(bytes,*value)) return Sys::fail(d::err(e));
++      auto meta=socket_meta(fd,true);
++      if (!meta) return Sys::fail(d::ENOMEM_);
++      std::lock_guard<std::mutex> hold(g_meta_lock);
++      if (meta->selector) return Sys::fail(d::err(EALREADY));
++      meta->selector=value;
++      return Sys::ok();
++    }
++    if (opt==0x1137) { // SO_CONNECTION_IDLE, advisory state shared by dup
++      int idle=0;
++      if (!get) {
++        if (a[4]!=sizeof idle) return Sys::fail(d::EINVAL_);
++        if (!copy_in(&idle,a[3],sizeof idle)) return Sys::fail(d::EFAULT_);
++      }
++      auto meta=socket_meta(fd,!get);
++      if (!meta && !get) return Sys::fail(d::ENOMEM_);
++      if (meta) {
++        std::lock_guard<std::mutex> hold(g_meta_lock);
++        if (get) idle=meta->connection_idle;
++        else meta->connection_idle=idle!=0;
++      }
++      return get?option_result(a,idle):Sys::ok();
++    }
 +    if (opt==kSoDelegated || opt==kSoDelegatedUuid) {
 +      const bool by_pid=opt==kSoDelegated;
 +      usernet::Delegate value{};
@@ -1080,7 +1130,7 @@ index b4da9a3..123b2bb 100644
      constexpr int kSoNecpAttributes = 0x1109;
      constexpr int kSoNecpClientUuid = 0x1111;
      constexpr int kSoExtBkIdle = 0x1114;
-@@ -4845,6 +5043,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4845,6 +5091,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      // Unknown here: refused (logged), so the caller sees it is not supported and can take
      // another path. An option that only tunes the connection is listed above as advisory;
      // one whose effect a caller relies on (a multicast membership) needs a real mapping.
@@ -1090,7 +1140,7 @@ index b4da9a3..123b2bb 100644
      ILOG(kMissing, "%ssockopt fd %d level %#x option %#x: refused", get ? "get" : "set", fd, darwin_level,
           darwin_opt);
      return Sys::fail(d::ENOPROTOOPT_);
-@@ -4937,6 +5138,9 @@ constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (
+@@ -4937,6 +5186,9 @@ constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (
  // each open description owns its clients and flows. Its eventfd stays readable
  // as long as any client has an unread result.
  struct NecpClient {
@@ -1100,7 +1150,7 @@ index b4da9a3..123b2bb 100644
    uint8_t id[16];
    bool read;
    bool offered;      // another process may claim it (necp_offer)
-@@ -4960,6 +5164,9 @@ struct NecpState {
+@@ -4960,6 +5212,9 @@ struct NecpState {
    NetworkRoute route;
    uint32_t generation = 1;
    uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
@@ -1110,7 +1160,7 @@ index b4da9a3..123b2bb 100644
    NecpClient client[4096];
    NecpFlow flow[16384];
    std::span<NecpClient> clients() { return {client, nclients.load()}; }
-@@ -5273,6 +5480,9 @@ void refresh_route() {
+@@ -5273,6 +5528,9 @@ void refresh_route() {
    }
    // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
    const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
@@ -1120,7 +1170,7 @@ index b4da9a3..123b2bb 100644
    uint32_t generation = 0;
    bool changed = false;
    for (auto& desc : g_necp) {
-@@ -5280,6 +5490,9 @@ void refresh_route() {
+@@ -5280,6 +5538,9 @@ void refresh_route() {
      shm::Hold hold(state.lock);
      necp_withdraw_claimed(state, desc.fds.front().number);
      bool different = state.route != route || state.dns_hash != dns_hash;
@@ -1130,7 +1180,7 @@ index b4da9a3..123b2bb 100644
      changed |= different || (generation && generation != state.generation);
      generation = std::max(generation, state.generation + different);
    }
-@@ -5287,8 +5500,14 @@ void refresh_route() {
+@@ -5287,8 +5548,14 @@ void refresh_route() {
    for (auto& desc : g_necp) {
      auto& state = *desc.state;
      shm::Hold hold(state.lock);
@@ -1147,7 +1197,7 @@ index b4da9a3..123b2bb 100644
      state.route = route;
      state.dns_hash = dns_hash;
      state.generation = generation;
-@@ -5407,9 +5626,35 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5407,9 +5674,35 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    };
    auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
    // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
@@ -1186,7 +1236,7 @@ index b4da9a3..123b2bb 100644
    if (to.loopback) {          // whatever Android's network does
      put32(5, 1);                        // INTERFACE_INDEX: lo0
      const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
-@@ -5429,7 +5674,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5429,7 +5722,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    }
    return n;
  }
@@ -1196,7 +1246,7 @@ index b4da9a3..123b2bb 100644
  
  // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
  // unique id. 0: none. A value shorter than the id is not one, as in XNU.
-@@ -5493,6 +5739,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
+@@ -5493,6 +5787,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
    start_route_watch();  // subscribe before sampling
    refresh_route();
    shm::Hold hold(state.lock);
@@ -1206,7 +1256,7 @@ index b4da9a3..123b2bb 100644
    state.client[state.nclients] = client;
    ++state.nclients;
    for (const auto& f : flows)
-@@ -5568,6 +5817,15 @@ Sys necp_action(const uint64_t* a) {
+@@ -5568,6 +5865,15 @@ Sys necp_action(const uint64_t* a) {
        uint32_t ftype = cp ? 3u : state.route.functional_type();
        iface = {"en0", kInterfaceIndex, state.generation, ftype, 0, flags, 1500};
      }
@@ -1222,7 +1272,7 @@ index b4da9a3..123b2bb 100644
      else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
      else return Sys::fail(d::ENOENT_);
      if (!copy_out(buf_addr, &iface, sizeof iface) ||
-@@ -5604,6 +5862,9 @@ Sys necp_action(const uint64_t* a) {
+@@ -5604,6 +5910,9 @@ Sys necp_action(const uint64_t* a) {
      case 1: {  // ADD
        if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
        NecpClient c{};
@@ -1232,7 +1282,7 @@ index b4da9a3..123b2bb 100644
        if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
        c.id[9] &= ~1;
        c.nparams = static_cast<uint16_t>(size);
-@@ -6003,8 +6264,9 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
+@@ -6003,8 +6312,9 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
    return -1;
  }
  
@@ -1244,7 +1294,7 @@ index b4da9a3..123b2bb 100644
    sockaddr_un local{}, peer{};
    socklen_t len = sizeof local, n = sizeof peer;
    return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-@@ -6014,6 +6276,10 @@ bool net_route_fd(int fd) {
+@@ -6014,6 +6324,10 @@ bool net_route_fd(int fd) {
           !memcmp(&local, &peer, len);
  }
  
@@ -1255,7 +1305,7 @@ index b4da9a3..123b2bb 100644
  // write and writev are sends too. Keep the whole vector in one datagram and
  // leave the descriptor's blocking mode alone for reads and other holders.
  Sys net_dgram_write(int fd, iovec* iov, int count) {
-@@ -6080,6 +6346,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
+@@ -6080,6 +6394,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
  }
  
  bool net_is_internal_fd(int fd) {
@@ -1265,7 +1315,7 @@ index b4da9a3..123b2bb 100644
    if (fd < 0) return false;
    {
      std::lock_guard<std::mutex> lock(g_necp_lock);
-@@ -6106,13 +6375,18 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
+@@ -6106,13 +6423,18 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
  
  void net_fd_received(int fd) {
    set_inert_ctl(fd, false);
@@ -1285,7 +1335,7 @@ index b4da9a3..123b2bb 100644
    bluetooth::audio::closed(fd);
    set_inert_ctl(fd, false);
    clear_local_dgram(fd);
-@@ -6140,6 +6414,24 @@ void necp_duplicated(int from, int to, bool clofork, bool fileport) {
+@@ -6140,6 +6462,24 @@ void necp_duplicated(int from, int to, bool clofork, bool fileport) {
    clear_local_dgram(to);
    set_tcp_unconnected(to, is_tcp_unconnected_bit(from));
    meta_duplicate(from, to);
@@ -1310,7 +1360,62 @@ index b4da9a3..123b2bb 100644
    if (!g_has_necp || from == to) return;
    std::lock_guard<std::mutex> lock(g_necp_lock);
    if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
-@@ -6506,13 +6798,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6469,7 +6809,20 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+       if (!copy_in(&ep, a[1], sizeof ep)) { *out = Sys::fail(d::EFAULT_); return true; }
+       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
+       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
+-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
++      unsigned scope=ep.srcif==kInterfaceIndex?0:ep.srcif;
++#ifdef IDROID_USERNET
++      bool supported=!scope || scope-usernet::tun_index<usernet::max_tunnels;
++      usernet::Interface pinned{};
++      if (scope && supported) {
++        pinned=usernet::snapshot(scope);
++        if (!pinned.present || pinned.index!=scope) {
++          *out=Sys::fail(d::err(ENETDOWN));return true;
++        }
++      }
++#else
++      bool supported=!scope;
++#endif
++      if (!supported || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+       Address dst, src;
+       int e = dst.read(ep.dst, ep.dst_len);
+       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
+@@ -6487,12 +6840,32 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+         e = src.read(ep.src, ep.src_len, true);
+         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
+         bool done = false;
++#ifdef IDROID_USERNET
++        if (!e && scope) {
++          uint8_t sa[28]{};
++          auto family=src.storage.ss_family;
++          if (family!=dst.storage.ss_family || (family!=AF_INET && family!=AF_INET6))
++            e=d::EAFNOSUPPORT_;
++          else {
++            size_t size=family==AF_INET?16:28;
++            memcpy(sa,&src.storage,size);
++            sa[0]=uint8_t(size);sa[1]=family==AF_INET?2:30;
++            if (int err=usernet::check_source(pinned,{sa,size})) e=d::err(err);
++          }
++          done=true;
++        } else
++#endif
+         if (!e) e = lo_route(fd, src, true, &done);
+         if (!e && !done && src.bind_host(fd) < 0) e = d::err(errno);
+       }
+       bool done;
+       if (!e) e = lo_route(fd, dst, false, &done);
++#ifdef IDROID_USERNET
++      if (scope && !e && done) e=d::err(ENETUNREACH);
++      *out = e ? Sys::fail(e) : lo_connected(fd,dst,connect_socket(fd,dst,scope?&pinned:nullptr));
++#else
+       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
++#endif
+       if (!out->err || out->err == d::EINPROGRESS_) {
+         size_t sent = 0;
+         uint32_t cid = 1;
+@@ -6506,13 +6879,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        Address addr;
        int e = addr.read(a[1], a[2], n == B_bind);
        uint8_t fam = 0;
@@ -1351,7 +1456,7 @@ index b4da9a3..123b2bb 100644
          *out = Sys::ok();  // PF_SYSTEM control socket
        } else if (e) *out = Sys::fail(e);
        else {
-@@ -6525,6 +6841,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6525,6 +6922,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -1383,7 +1488,7 @@ index b4da9a3..123b2bb 100644
        bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
        uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
        if (!recv || dst) {
-@@ -6536,6 +6877,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6536,6 +6958,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        }
        Address addr;
        ssize_t r;
@@ -1403,7 +1508,7 @@ index b4da9a3..123b2bb 100644
        if (recv) {
          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
            if (!is_icmp_v4_fd(fd)) {
-@@ -6620,6 +6974,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6620,6 +7055,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          }
          if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
        }
@@ -1415,7 +1520,7 @@ index b4da9a3..123b2bb 100644
        if (r >= 0 && dst && !addr.write_guest(dst, len)) {
          *out = Sys::fail(d::EFAULT_);
          return true;
-@@ -6628,23 +6987,43 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6628,23 +7068,43 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_sendto: case B_sendto_nocancel: {
@@ -1466,7 +1571,7 @@ index b4da9a3..123b2bb 100644
        if (!e && is_icmp_v4_fd(fd)) {
          if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
          std::vector<uint8_t> flat(a[2]);
-@@ -6654,7 +7033,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6654,7 +7114,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
            sr = icmp_send_packet(fd, flat.data(), flat.size(), sflags,
@@ -1475,7 +1580,7 @@ index b4da9a3..123b2bb 100644
          }
          *out = host(sr);
          return true;
-@@ -6667,14 +7046,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6667,14 +7127,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          uint8_t hdr8[8];
          if (copy_in(hdr8, a[1], sizeof hdr8)) {
            icmp6_note_send(fd, hdr8, sizeof hdr8,
@@ -1492,7 +1597,7 @@ index b4da9a3..123b2bb 100644
          iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
          ssize_t mdns_r = -1;
          int mdns_e = 0;
-@@ -6706,8 +7085,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6706,8 +7166,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                             SYS_sendmsg, fd, reinterpret_cast<long>(&msg), send_mode.host_flags))
                       : sendmsg(fd, &msg, send_mode.host_flags);
          }
@@ -1503,7 +1608,7 @@ index b4da9a3..123b2bb 100644
          return pthread_cancel::use_cancel_syscall()
                     ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
                           SYS_sendto, fd, static_cast<long>(a[1]), static_cast<long>(a[2]),
-@@ -6720,11 +7099,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6720,11 +7180,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(send_mode.may_block);
            r = send();
@@ -1517,7 +1622,15 @@ index b4da9a3..123b2bb 100644
        return true;
      }
      case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
-@@ -6784,6 +7163,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6771,6 +7231,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+     case B_listen:
+       *out = listen_socket(fd, static_cast<int>(a[1]));
+       if (!out->err) {
++        tcp_endpoints::connected(fd);
+         if (tcp_never_connected(fd)) set_tcp_unconnected(fd, true);
+         kevent::socket_ready(fd);
+       }
+@@ -6784,6 +7245,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
      case B_getsockopt: case B_setsockopt:
        *out = socket_option(fd, a, n == B_getsockopt);
        return true;
@@ -1531,7 +1644,7 @@ index b4da9a3..123b2bb 100644
      case B_necp_client_action: *out = necp_action(a); return true;
      default: return false;
 diff --git a/kernel/bsd_proc.cpp b/kernel/bsd_proc.cpp
-index b330547..0d9beb9 100644
+index b330547..495b0f7 100644
 --- a/kernel/bsd_proc.cpp
 +++ b/kernel/bsd_proc.cpp
 @@ -32,6 +32,9 @@
@@ -1560,12 +1673,21 @@ index b330547..0d9beb9 100644
  
  namespace d = idroid::darwin;
  
+@@ -259,7 +271,7 @@ uint32_t visible_fd_count(int32_t target, int32_t caller) {
+
+ }  // namespace
+
+-// Snapshot connected TCP sockets only. Resolve a live, visible guest fd before
++// Snapshot connected and listening TCP sockets. Resolve a live, visible guest fd before
+ // trusting a cached endpoint. Never expose host PIDs or stale cache entries.
+ Sys read_tcp_pcblist(uint64_t dst, uint64_t lenp, uint64_t newp) {
+   if (newp) return Sys::fail(d::EPERM_);
 @@ -291,7 +303,7 @@ Sys read_tcp_pcblist(uint64_t dst, uint64_t lenp, uint64_t newp) {
        struct stat st{};
        if (fstatat(dirfd(dir), entry->d_name, &st, 0) || !S_ISSOCK(st.st_mode)) continue;
        tcp_endpoints::Tuple tuple{};
 -      if (!tcp_endpoints::lookup(st, tuple) || !tuple.local_port || !tuple.remote_port) continue;
-+      if (!lookup_guest_tcp(st, tuple) || !tuple.local_port || !tuple.remote_port) continue;
++      if (!lookup_guest_tcp(st, tuple) || !tcp_pcblist::visible(tuple)) continue;
        if (proc::host_pid_of(pid) != hp || !can_inspect(pid, caller)) break;
        auto [it, fresh] = owners.try_emplace(std::make_pair(st.st_dev, st.st_ino),
                                              Owner{pid, cred.euid, tuple});
@@ -1578,6 +1700,14 @@ index b330547..0d9beb9 100644
            // bsd/sys/proc_info.h: socket_info.soi_proto.pri_tcp, with
            // network-order ports and IPv4 in the last four bytes of in4in6_addr.
            family = tcp.family == AF_INET ? 2 : 30;
+@@ -766,6 +778,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
+           memcpy(ip + 32, &tcp.remote, 16);
+           memcpy(ip + 48, &tcp.local, 16);
+           memcpy(b + 24 + 144, &handle, 8);  // soi_pcb
++          if (tcp.state == 1) b[24 + 164] = 2;  // soi_options: SO_ACCEPTCONN
+           b[24 + 168] = tcp.state == 4 ? 2 : 0;  // SOI_S_ISCONNECTED
+           ip[80] = tcp.state;                    // tcpsi_state
+         }
 diff --git a/kernel/bsd_sysctl.cpp b/kernel/bsd_sysctl.cpp
 index b220dfa..ff53821 100644
 --- a/kernel/bsd_sysctl.cpp
@@ -1749,6 +1879,147 @@ index 0000000..97b7c38
 +  return status==absent ? 0 : status ? status : exists;
 +}
 +}
+diff --git a/kernel/tcp_endpoints.h b/kernel/tcp_endpoints.h
+index 4f1a46c..99e5f18 100644
+--- a/kernel/tcp_endpoints.h
++++ b/kernel/tcp_endpoints.h
+@@ -12,6 +12,7 @@
+ #include <sys/stat.h>
+
+ #include "shm.h"
++#include "tcp_pcblist.h"
+
+ namespace idroid::tcp_endpoints {
+ struct Tuple {
+@@ -29,6 +30,8 @@ struct Bucket {
+   shm::Lock lock;
+   uint32_t next;
+   Entry entries[4];
++  uint32_t next_listener;
++  Entry listeners[2];
+ };
+ inline Bucket* buckets;
+ inline constexpr int kBuckets = 1024;
+@@ -44,6 +47,9 @@ inline bool lookup(const struct stat& st, Tuple& result) {
+   if (!buckets) return false;
+   Bucket& bucket = buckets[st.st_ino % kBuckets];
+   shm::Hold h(bucket.lock);
++  for (const auto& entry:bucket.listeners) {
++    if (matches(entry,st)) {result=entry.tuple;return true;}
++  }
+   for (const auto& entry : bucket.entries) {
+     if (!matches(entry, st)) continue;
+     result = entry.tuple;
+@@ -59,10 +65,32 @@ inline void disconnected(int fd, const struct stat& st) {
+   if (fstat(fd, &current) || !S_ISSOCK(current.st_mode)) return;
+   Bucket& bucket = buckets[st.st_ino % kBuckets];
+   shm::Hold h(bucket.lock);
++  for (auto& entry:bucket.listeners)
++    if (matches(entry,st) && matches(entry,current)) entry={};
+   for (auto& entry : bucket.entries)
+     if (matches(entry, st) && matches(entry, current)) entry = {};
+ }
+
++inline void remember(int fd,const struct stat& st,const Tuple& t) {
++  struct stat current{};
++  Entry snapshot{st.st_dev, st.st_ino, st.st_ctim, t};
++  if (fstat(fd, &current) || !S_ISSOCK(current.st_mode) || !matches(snapshot, current)) return;
++  Bucket& bucket = buckets[st.st_ino % kBuckets];
++  shm::Hold h(bucket.lock);
++  for (auto& entry : bucket.entries) {
++    if (!matches(entry, st)) continue;
++    entry.tuple = t;
++    return;
++  }
++  // Connections churn quickly. Keep listeners in independent slots.
++  if (t.state==1) {
++    for (auto& entry:bucket.listeners) {
++      if (matches(entry,st)) {entry.tuple=t;return;}
++    }
++    bucket.listeners[bucket.next_listener++ % 2]=snapshot;
++  } else bucket.entries[bucket.next++ % 4] = snapshot;
++}
++
+ inline void connected(int fd) {
+   if (!buckets) return;
+   int proto = 0;
+@@ -76,7 +104,11 @@ inline void connected(int fd) {
+   if (getpeername(fd, reinterpret_cast<sockaddr*>(&remote), &b)) {
+     // A reset leaves the same open socket, so the identity alone cannot
+     // invalidate its previous ESTABLISHED tuple. Keep transient errors out.
+-    if (errno == ENOTCONN) disconnected(fd, st);
++    if (errno == ENOTCONN) {
++      Tuple t{};
++      if (tcp_pcblist::listener(fd,local,t)) remember(fd,st,t);
++      else disconnected(fd,st);
++    }
+     return;
+   }
+   if (local.ss_family != remote.ss_family) return;
+@@ -104,16 +136,6 @@ inline void connected(int fd) {
+     t.local = l.sin6_addr;
+     t.remote = r.sin6_addr;
+   } else return;
+-  struct stat current{};
+-  Entry snapshot{st.st_dev, st.st_ino, st.st_ctim, t};
+-  if (fstat(fd, &current) || !S_ISSOCK(current.st_mode) || !matches(snapshot, current)) return;
+-  Bucket& bucket = buckets[st.st_ino % kBuckets];
+-  shm::Hold h(bucket.lock);
+-  for (auto& entry : bucket.entries) {
+-    if (!matches(entry, st)) continue;
+-    entry.tuple = t;
+-    return;
+-  }
+-  bucket.entries[bucket.next++ % 4] = snapshot;
++  remember(fd,st,t);
+ }
+ }  // namespace idroid::tcp_endpoints
+diff --git a/kernel/tcp_pcblist.h b/kernel/tcp_pcblist.h
+index d78b205..ab8c922 100644
+--- a/kernel/tcp_pcblist.h
++++ b/kernel/tcp_pcblist.h
+@@ -3,12 +3,41 @@
+
+ #include <cstdint>
+ #include <cstring>
++#include <netinet/in.h>
++#include <sys/socket.h>
+
+ namespace idroid::tcp_pcblist {
+ // Darwin LP64 wire layout: XNU bsd/netinet/{in_pcb,tcp_var}.h,
+ // bsd/sys/socketvar.h and the record order in bsd/netinet/in_pcblist.c.
+ // The lengths use 4-byte packing, the following object starts at an 8-byte
+ // boundary. Unsupported counters, pointers and flags remain zero.
++// getpeername fails for a listener just as it does for a closed TCP
++// socket. Publish a zero peer only when the kernel confirms SO_ACCEPTCONN.
++template<class Tuple>
++bool listener(int fd,const sockaddr_storage& local,Tuple& out) {
++  int accepting=0;
++  socklen_t len=sizeof accepting;
++  if (getsockopt(fd,SOL_SOCKET,SO_ACCEPTCONN,&accepting,&len) || !accepting) return false;
++  Tuple t{};
++  t.state=1; // TSI_S_LISTEN
++  t.family=local.ss_family;
++  if (local.ss_family==AF_INET) {
++    auto& in=reinterpret_cast<const sockaddr_in&>(local);
++    t.local_port=in.sin_port;
++    memcpy(t.local.s6_addr+12,&in.sin_addr,4);
++  } else if (local.ss_family==AF_INET6) {
++    auto& in=reinterpret_cast<const sockaddr_in6&>(local);
++    t.local_port=in.sin6_port;
++    t.local=in.sin6_addr;
++  } else return false;
++  if (!t.local_port) return false;
++  out=t;
++  return true;
++}
++template<class Tuple>
++bool visible(const Tuple& t) {
++  return t.local_port && (t.state==1 ? !t.remote_port : t.remote_port!=0);
++}
+ struct Generation {
+   uint32_t length = 24, count;
+   uint64_t generation = 1, sockets = 1;
 diff --git a/kernel/trap.h b/kernel/trap.h
 index daec175..47cb768 100644
 --- a/kernel/trap.h
@@ -1791,10 +2062,10 @@ index 0000000..08e4946
 +#define LWIP_TIMEVAL_PRIVATE 0
 diff --git a/kernel/usernet/completion.h b/kernel/usernet/completion.h
 new file mode 100644
-index 0000000..2776a41
+index 0000000..1a447fd
 --- /dev/null
 +++ b/kernel/usernet/completion.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,163 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -1868,6 +2139,20 @@ index 0000000..2776a41
 +    uint8_t peer[28]{},local[28]{};
 +    uint64_t device=0,inode=0;
 +    timespec created{};
++    // getsockname is valid before connect completes, including before
++    // the worker has selected a source. Never expose the Unix relay fd.
++    int endpoint(uint8_t *out,bool source) const {
++      if (!source && (status || multi_limit)) return ENOTCONN;
++      const auto *sa=source?local:peer;
++      if (!sa[0] && source && (peer[0]==16 || peer[0]==28)) {
++        memset(out,0,peer[0]);
++        out[0]=peer[0];out[1]=peer[1];
++        return 0;
++      }
++      if (!sa[0]) return EADDRNOTAVAIL;
++      memcpy(out,sa,sa[0]);
++      return 0;
++    }
 +    bool matches(const struct stat& st) const {
 +      if (udp || !cookie || status || retired || !inode || !local[0] || !S_ISSOCK(st.st_mode)) return false;
 +      if (uint64_t(st.st_ino)!=inode || uint64_t(st.st_dev)!=device) return false;
@@ -2259,10 +2544,10 @@ index 0000000..c8d1c86
 +} // namespace usernet
 diff --git a/kernel/usernet/group.h b/kernel/usernet/group.h
 new file mode 100644
-index 0000000..37beef8
+index 0000000..a6c2b50
 --- /dev/null
 +++ b/kernel/usernet/group.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,95 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -2271,8 +2556,10 @@ index 0000000..37beef8
 +#include <string>
 +namespace usernet {
 +// XNU flow_divert_proto.h. Only policy-selected flows are supported.
-+// No token import/export. Never retain the provider's token key.
++// Never retain the provider key or accept caller-supplied identity.
 +struct Origin {
++  uint32_t selector_unit=0;
++  char host[256]{};
 +  char ident[256]{};
 +  uint8_t cdhash[20]{};
 +  int32_t audit[8]{};
@@ -2520,10 +2807,10 @@ index 0000000..bc8d6e5
 +#define IPV6_FRAG_COPYHEADER 1
 diff --git a/kernel/usernet/path_query.h b/kernel/usernet/path_query.h
 new file mode 100644
-index 0000000..c3726a4
+index 0000000..3920170
 --- /dev/null
 +++ b/kernel/usernet/path_query.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,102 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Client parameters and results use XNU bsd/net/necp.h, native arm64 TLVs.
@@ -2570,6 +2857,14 @@ index 0000000..c3726a4
 +  bool proxy() const {return policy==4;}
 +  bool tunnel() const {return policy==6;}
 +};
++// A connectx scope constrains an existing route. Never substitute the
++// host network, another tunnel or a new occupant of the same index.
++inline int check_scope(unsigned index,unsigned generation,const Selection& path,unsigned current) {
++  if (path.error) return path.error;
++  if (!index) return 0;
++  if (!generation || current!=generation) return ENETDOWN;
++  return path.tunnel() && path.parameter==index?0:ENETUNREACH;
++}
 +struct Available {
 +  uint32_t proxy_unit=0,mtu=0;
 +  bool v4=false,v6=false;
@@ -2620,10 +2915,10 @@ index 0000000..c3726a4
 +}
 diff --git a/kernel/usernet/policy.h b/kernel/usernet/policy.h
 new file mode 100644
-index 0000000..c544507
+index 0000000..e3b9b0e
 --- /dev/null
 +++ b/kernel/usernet/policy.h
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,325 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// NECP policy TLV layout and constants: XNU bsd/net/necp.h. Host order on
@@ -2631,6 +2926,7 @@ index 0000000..c544507
 +// on unsupported conditions. Caller owns session authorization and locking.
 +#include "divert.h"
 +#include <array>
++#include <cerrno>
 +#include <optional>
 +#include <string_view>
 +#include <cstring>
@@ -2719,6 +3015,60 @@ index 0000000..c544507
 +  if (b.empty() || b.size()>=N || std::find(b.begin(),b.end(),0)!=b.end()) return false;
 +  std::copy(b.begin(),b.end(),out);out[b.size()]=0;return true;
 +}
++// A destination selector is additional metadata, never authentication.
++// Accept only a single provider and the original destination. Identity,
++// signed, migration and opaque token formats require separate verification.
++struct FlowSelector {
++  uint32_t unit=0,generation=0,slot=0,port=0;
++  uint8_t target[28]{};
++  char host[256]{};
++  int parse(Bytes b,unsigned& field) {
++    *this={};
++    field=0;
++    uint32_t aggregate=0;
++    while (!b.empty()) {
++      field=b[0];
++      if (b.size()<5) return EINVAL;
++      auto n=be32(b.subspan(1));
++      b=b.subspan(5);
++      if (!n || n>b.size()) return EINVAL;
++      auto v=b.first(n);b=b.subspan(n);
++      switch (field) {
++        case 10:
++          if (unit || n!=4 || !(unit=be32(v)) || unit>30) return EINVAL;
++          break;
++        case 26:
++          if (aggregate || n!=4 || !(aggregate=be32(v))) return EINVAL;
++          break;
++        case 21:
++          if (host[0] || !name_field(host,v)) return EINVAL;
++          for (unsigned char ch: v)
++            if (ch && (ch<=32 || ch>=127)) return EINVAL;
++          break;
++        case 22:
++          if (target[0] || !Endpoint::parse(v)) return EINVAL;
++          memcpy(target,v.data(),n);
++          break;
++        case 23:
++          if (port || n!=4 || !(port=le32(v)) || port>65535) return EINVAL;
++          break;
++        default:return EACCES;
++      }
++    }
++    field=0;
++    if (!unit || (aggregate && divert_unit(aggregate)!=unit)) return EINVAL;
++    return 0;
++  }
++  int match(Bytes sa,unsigned selected,unsigned index,unsigned gen) const {
++    if (!unit) return 0;
++    if (selected!=unit) return EACCES;
++    if (!gen || generation!=gen || slot!=index) return ENETDOWN;
++    auto dst=Endpoint::parse(sa);
++    if (!dst || (port && port!=dst->port)) return EACCES;
++    if (target[0] && (target[0]!=sa.size() || memcmp(target,sa.data(),sa.size()))) return EACCES;
++    return 0;
++  }
++};
 +struct Rule {
 +  Identity client{};
 +  uint32_t flag_mask=0;
@@ -2896,10 +3246,10 @@ index 0000000..c544507
 +}
 diff --git a/kernel/usernet/relay.h b/kernel/usernet/relay.h
 new file mode 100644
-index 0000000..92f1eea
+index 0000000..b62225c
 --- /dev/null
 +++ b/kernel/usernet/relay.h
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,391 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "routes.h"
@@ -3184,7 +3534,14 @@ index 0000000..92f1eea
 +    if (proxy) {
 +      if (!origin || !group.allows(*origin)) return EACCES;
 +      p->policy=check;
++      if (origin->selector_unit && origin->selector_unit!=provider_unit) return EACCES;
 +      auto request=p->flow.start(sa,udp,check!=nullptr);
++      if (origin->selector_unit) {
++        number(request,10,provider_unit);
++        size_t len=strnlen(origin->host,sizeof origin->host);
++        if (len==sizeof origin->host) return EINVAL;
++        if (len) attr(request,21,{reinterpret_cast<const uint8_t*>(origin->host),len});
++      }
 +      attr(request,25,{reinterpret_cast<const uint8_t*>(origin->ident),strlen(origin->ident)});
 +      attr(request,24,origin->cdhash);
 +      attr(request,32,{reinterpret_cast<const uint8_t*>(origin->audit),sizeof origin->audit});
@@ -3199,6 +3556,10 @@ index 0000000..92f1eea
 +    } else {
 +      p->tcp=stream_open(fd,dst->address.data(),unsigned(dst->address.size()),dst->port);
 +      if (!p->tcp) return errno;
++      if (completion.cookie && completion.bound) {
++        uint8_t local[28]{};
++        if (stream_local(p->tcp,local)) completion.bound(completion.cookie,local);
++      }
 +    }
 +    p->fd=fd;
 +    p->completion=completion;
@@ -3471,10 +3832,10 @@ index 0000000..e3f5045
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..13e0507
+index 0000000..cc0dc92
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1363 @@
+@@ -0,0 +1,1434 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -3559,6 +3920,7 @@ index 0000000..13e0507
 +  static constexpr unsigned capacity=160;
 +  struct Limit {uint64_t second=0;unsigned count=0,skipped=0;};
 +  Limit limits[unsigned(Event::total)]{};
++  char last_detach[256]{},last_scope[256]{},last_token[256]{};
 +  char first_send[256]{},first_read[256]{},first_reply[256]{},first_failure[256]{};
 +  char first_snapshot[256]{},first_policy[256]{},first_write[256]{},first_rejection[256]{},first_down[256]{},first_route[256]{};
 +  char lines[capacity][256]{};
@@ -3600,6 +3962,9 @@ index 0000000..13e0507
 +             (unsigned long long)h.next,(long long)ts.tv_sec*1000+ts.tv_nsec/1000000,
 +             int(proc::self_pid()),limit.skipped,msg);
 +    limit.skipped=0;
++    if (kind==Event::release) memcpy(h.last_detach,line,sizeof line);
++    if (kind==Event::connect && !strncmp(msg,"connectx ",9)) memcpy(h.last_scope,line,sizeof line);
++    if (kind==Event::option && !strncmp(msg,"token ",6)) memcpy(h.last_token,line,sizeof line);
 +    if (kind==Event::relay && !strncmp(msg,"flow stage=",11)) {
 +      auto dst=!strncmp(msg+11,"sent ",5)?h.first_send:
 +               !strncmp(msg+11,"received ",9)?h.first_reply:
@@ -3811,6 +4176,16 @@ index 0000000..13e0507
 +  });
 +  bool ready=w->proxy && r->attach_provider(w->peer,w->unit);
 +  for (;;) {
++    // Pending connects used to skip the poll at the bottom indefinitely.
++    // Observe a closed peer even under a continuous stream of new jobs.
++    pollfd closed{w->peer,0,0};
++#ifdef POLLRDHUP
++    if (w->proxy) closed.events=POLLRDHUP;
++#endif
++    if (poll(&closed,1,0)>0 && (closed.revents&(POLLHUP|POLLERR|POLLNVAL|closed.events))) {
++      reason="peer_closed";
++      break;
++    }
 +    Job job{};
 +    Interface cfg;
 +    uint32_t current=0;
@@ -3928,6 +4303,15 @@ index 0000000..13e0507
 +      break;
 +    }
 +  }
++  // Withdraw this generation before teardown can block on the lwIP lock.
++  {
++    shm::Hold guard(state->lock);
++    auto& c=control(w->slot);
++    if (c.generation==w->generation && c.usable) {
++      c.usable=false;
++      ++state->epoch;
++    }
++  }
 +  {Hold stack(stack_lock);r.reset();}
 +  trace(Event::release,"detach proxy=%d slot=%u gen=%u reason=%s",w->proxy,w->slot,w->generation,reason);
 +  {
@@ -3961,6 +4345,8 @@ index 0000000..13e0507
 +  for (const auto* stage:{h.first_send,h.first_read,h.first_reply,h.first_failure}) {
 +    if (stage[0]) {result+="first_flow ";result+=stage;result+='\n';}
 +  }
++  for (auto line:{h.last_detach,h.last_scope,h.last_token})
++    if (*line) {result+="last ";result+=line;result+='\n';}
 +  for (auto i=h.next>History::capacity?h.next-History::capacity:0;i<h.next;++i) {
 +    result+=h.lines[i%History::capacity];result+='\n';
 +  }
@@ -4184,12 +4570,7 @@ index 0000000..13e0507
 +  if (r->status==EINPROGRESS && millis()>=r->deadline-60000)
 +    state->results.complete(cookie,ETIMEDOUT,millis());
 +  if (consume) return state->results.consume(*r);
-+  if (!r->status && peer) {
-+    if (!local && r->multi_limit) return ENOTCONN;
-+    const auto *sa=local?r->local:r->peer;
-+    if (!sa[0]) return EADDRNOTAVAIL;
-+    memcpy(peer,sa,sa[0]);
-+  }
++  if (peer) return r->endpoint(peer,local);
 +  return r->status;
 +}
 +bool address(int fd,uint32_t (&out)[8]) {
@@ -4337,6 +4718,20 @@ index 0000000..13e0507
 +    c.receive_hint=std::min(value,2*1024*1024);
 +    return;
 +  }
++}
++int flow_selector(Bytes bytes,FlowSelector& value) {
++  unsigned field=0;
++  int error=value.parse(bytes,field);
++  if (!state) return ENETDOWN;
++  if (!error) {
++    shm::Hold guard(state->lock);
++    auto slot=group_slot(value.unit);
++    if (slot==control_count || !control(slot).usable) error=ENETDOWN;
++    else {value.slot=slot;value.generation=control(slot).generation;}
++  }
++  trace(Event::option,"token bytes=%u field=%u unit=%u gen=%u errno=%d",
++        unsigned(bytes.size()),field,value.unit,value.generation,error);
++  return error;
 +}
 +void refused_option(int level,int opt,bool get) {
 +  if (state && state->active.load())
@@ -4609,7 +5004,7 @@ index 0000000..13e0507
 +}
 +// Returns -1 only for ordinary traffic, otherwise zero or a host errno.
 +// A failed tunnel never retries a selected destination over the host.
-+int redirect(int fd,const sockaddr_storage& dst,bool datagram_send,bool multipath,Delegate delegate) {
++int redirect(int fd,const sockaddr_storage& dst,bool datagram_send,bool multipath,Delegate delegate,const Interface* pin,const FlowSelector& selector) {
 +  if (datagram_send && multi_limit(fd)) {
 +    uint8_t sa[28]{};
 +    if (dst.ss_family!=AF_INET && dst.ss_family!=AF_INET6) return EAFNOSUPPORT;
@@ -4633,18 +5028,21 @@ index 0000000..13e0507
 +    int previous=stream_result(fd,false);
 +    if (previous>=0) return previous==EINPROGRESS?EALREADY:previous?previous:EISCONN;
 +  }
-+  if (!state || !state->active.load()) return -1;
++  unsigned scope=pin?pin->index:0;
++  const bool scoped=pin!=nullptr;
++  const bool constrained=scoped || selector.unit;
++  if (!state || !state->active.load()) return constrained?ENETDOWN:-1;
 +  Job j{};
 +  if (dst.ss_family==AF_INET) {
 +    auto host=ntohl(reinterpret_cast<const sockaddr_in&>(dst).sin_addr.s_addr);
-+    if ((host>>24)==127 || !host || IN_MULTICAST(host)) return -1;
++    if ((host>>24)==127 || !host || IN_MULTICAST(host)) return constrained?ENETUNREACH:-1;
 +    memcpy(j.sa,&dst,16);j.sa[0]=16;j.sa[1]=2;
 +  } else if (dst.ss_family==AF_INET6) {
 +    auto& ip=reinterpret_cast<const sockaddr_in6&>(dst).sin6_addr;
 +    if (IN6_IS_ADDR_LOOPBACK(&ip) || IN6_IS_ADDR_LINKLOCAL(&ip) ||
-+        IN6_IS_ADDR_MULTICAST(&ip) || IN6_IS_ADDR_UNSPECIFIED(&ip)) return -1;
++        IN6_IS_ADDR_MULTICAST(&ip) || IN6_IS_ADDR_UNSPECIFIED(&ip)) return constrained?ENETUNREACH:-1;
 +    memcpy(j.sa,&dst,28);j.sa[0]=28;j.sa[1]=30;
-+  } else return -1;
++  } else return constrained?EAFNOSUPPORT:-1;
 +  struct stat before{};
 +  if (fstat(fd,&before)<0) return errno;
 +  int type=0;
@@ -4667,17 +5065,40 @@ index 0000000..13e0507
 +  const Target target{{j.sa,j.sa[0]},type==SOCK_STREAM?6u:17u};
 +  {
 +    shm::Hold guard(state->lock);
++    unsigned scope_generation=scoped?pin->generation:0;
++    if (scoped) {
++      if (scope-tun_index>=max_tunnels) return ENXIO;
++      const auto& t=state->tunnels[scope-tun_index];
++      if (!live(t.ctl) || !t.config.present || t.ctl.generation!=scope_generation ||
++          t.config.addr!=pin->addr || t.config.has6!=pin->has6 ||
++          memcmp(t.config.addr6,pin->addr6,sizeof pin->addr6)) return ENETDOWN;
++      auto original=query_locked(target,caller);
++      if (original.error || original.proxy()) return original.error?original.error:EACCES;
++      memcpy(caller.interface,t.config.name,sizeof caller.interface);
++    }
 +    auto selection=query_locked(target,caller);
++    if (scoped) {
++      selection.error=check_scope(scope,scope_generation,selection,state->tunnels[scope-tun_index].ctl.generation);
++      trace(Event::connect,"connectx scope=%u gen=%u policy=%u parameter=%u errno=%d",
++            scope,scope_generation,selection.policy,selection.parameter,selection.error);
++    }
 +    epoch=state->epoch.load();mtu=selection.mtu;
 +    if (selection.error || selection.tunnel() || selection.proxy() || state->proxies[0].owner || state->tunnels[0].ctl.owner)
 +      trace(Event::select,"select af=%u proto=%u policy=%u parameter=%u mtu=%u errno=%d",
 +            unsigned(j.sa[1]),target.protocol,selection.policy,selection.parameter,selection.mtu,selection.error);
 +    if (selection.error) return selection.error;
++    if (selector.unit && !selection.proxy()) return EACCES;
 +    if (!selection.tunnel() && !selection.proxy()) return -1;
 +    proxy=selection.proxy();
 +    if (!proxy) {slot=selection.parameter-tun_index;if (slot>=max_tunnels) return ENETDOWN;}
 +    else {slot=group_slot(selection.parameter);if (slot==control_count) return ENETDOWN;}
 +    generation=control(slot).generation;
++    if (selector.unit) {
++      int e=selector.match(target.sa,selection.parameter,slot,generation);
++      if (e) return e;
++      j.origin.selector_unit=selector.unit;
++      memcpy(j.origin.host,selector.host,sizeof j.origin.host);
++    }
 +  }
 +  auto wire=wire_v4(target.sa);
 +  if (wire[0]) {
@@ -4760,7 +5181,18 @@ index 0000000..13e0507
 +    auto& c=control(slot);
 +    // Preparing the socketpair and the signed origin happens outside the
 +    // shared lock. A policy update in that interval may change the route.
-+    if (epoch!=state->epoch.load()) {
++    if (scoped) {
++      const auto& cfg=state->tunnels[slot].config;
++      if (c.generation!=generation || cfg.addr!=pin->addr || cfg.has6!=pin->has6 ||
++          memcmp(cfg.addr6,pin->addr6,sizeof pin->addr6)) error=ENETDOWN;
++      if (!error && epoch!=state->epoch.load()) {
++        auto base=caller;
++        base.interface[0]=0;
++        auto original=query_locked(target,base);
++        if (original.error || original.proxy()) error=original.error?original.error:EACCES;
++      }
++    }
++    if (!error && epoch!=state->epoch.load()) {
 +      auto latest=query_locked(target,caller);
 +      if (latest.error) error=latest.error;
 +      else if (proxy?(!latest.proxy() || latest.parameter!=c.unit):(!latest.tunnel() || latest.parameter!=tun_index+slot)) error=EAGAIN;
@@ -4840,10 +5272,10 @@ index 0000000..13e0507
 +}
 diff --git a/kernel/usernet/runtime.h b/kernel/usernet/runtime.h
 new file mode 100644
-index 0000000..62d4305
+index 0000000..bdce800
 --- /dev/null
 +++ b/kernel/usernet/runtime.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,70 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <cstddef>
@@ -4866,6 +5298,18 @@ index 0000000..62d4305
 +  uint8_t addr6[16]{},mask6[16]{};
 +  bool present=false,has6=false;
 +};
++// connectx may specify a guest source address. It cannot be bound to
++// the host socket. lwIP selects the address of the pinned interface.
++inline int check_source(const Interface& iface,Bytes src) {
++  auto from=Endpoint::parse(src);
++  if (!from) return EAFNOSUPPORT;
++  if (from->port) return EOPNOTSUPP;
++  if (mapped_peer(src)) return check_source(iface,wire_v4(src));
++  auto ip=from->address;
++  if (std::all_of(ip.begin(),ip.end(),[](uint8_t v){return !v;})) return 0;
++  if (ip.size()==4) return iface.addr && !memcmp(ip.data(),&iface.addr,4)?0:EADDRNOTAVAIL;
++  return iface.has6 && !memcmp(ip.data(),iface.addr6,16)?0:EADDRNOTAVAIL;
++}
 +void init();
 +std::string diagnostics();
 +void route_event(const char *stage,unsigned op,int error);
@@ -4889,6 +5333,7 @@ index 0000000..62d4305
 +void received_control(int fd);
 +bool divert_read(int fd,size_t bytes,bool peek,bool truncated,bool recvmsg_call=false);
 +void divert_buffer(int fd,int value);
++int flow_selector(Bytes bytes,FlowSelector& value);
 +void refused_option(int level,int opt,bool get);
 +void duplicated(int from,int to);
 +void closed(int fd);
@@ -4898,12 +5343,12 @@ index 0000000..62d4305
 +int configure(const Interface& expected,uint32_t cmd,const uint8_t *data,size_t n);
 +int route(Packet& packet);
 +void dump_routes(Packet& out,int af,int op,int filter);
-+int redirect(int fd,const sockaddr_storage& dst,bool datagram_send=false,bool multipath=false,Delegate delegate={});
++int redirect(int fd,const sockaddr_storage& dst,bool datagram_send=false,bool multipath=false,Delegate delegate={},const Interface* scope=nullptr,const FlowSelector& selector={});
 +bool name(int fd,char (&out)[16]);
 +}
 diff --git a/kernel/usernet/stream.c b/kernel/usernet/stream.c
 new file mode 100644
-index 0000000..8f4b718
+index 0000000..5a45a1f
 --- /dev/null
 +++ b/kernel/usernet/stream.c
 @@ -0,0 +1,259 @@
@@ -5159,7 +5604,7 @@ index 0000000..8f4b718
 +  return out[0];
 +}
 +int stream_local(const struct user_stream *stream,uint8_t out[28]) {
-+  if (!stream || !stream->tcp || stream->status!=1) return 0;
++  if (!stream || !stream->tcp || stream->status<0) return 0;
 +  return local_address(&stream->tcp->local_ip,stream->tcp->local_port,out);
 +}
 +int dgram_local(const struct user_dgram *d,uint8_t out[28]) {
@@ -5857,6 +6302,24 @@ index 0000000..77a48df
 +  close(fd);
 +  puts("empty metadata request: absent, zero-length, marked, bad record and read errors OK");
 +}
+diff --git a/tests/host/socktest.cpp b/tests/host/socktest.cpp
+index 845df94..476e4c3 100644
+--- a/tests/host/socktest.cpp
++++ b/tests/host/socktest.cpp
+@@ -2316,6 +2316,13 @@ int main() {
+   check("getsockname", r.err == 0 && port != 0);
+   r = call(B_listen, {static_cast<uint64_t>(listener), 8});
+   check("listen", r.err == 0);
++  struct stat listening_id{};
++  tcp_endpoints::Tuple listening{};
++  check("TCP LISTEN snapshot", !fstat(listener,&listening_id) &&
++        tcp_endpoints::lookup(listening_id,listening) && listening.state==1 &&
++        listening.local_port==port && !listening.remote_port);
++  tcp_endpoints::connected(listener);
++  check("listener survives proc_pidfdinfo refresh",tcp_endpoints::lookup(listening_id,listening));
+
+   int client = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
+   darwin_in(kAddr, port, htonl(INADDR_LOOPBACK));
 diff --git a/tests/host/stagingmetadata.m b/tests/host/stagingmetadata.m
 new file mode 100644
 index 0000000..07a2cd3
@@ -6003,12 +6466,14 @@ index 0000000..d819532
 +}
 diff --git a/tests/host/usercontrol.cpp b/tests/host/usercontrol.cpp
 new file mode 100644
-index 0000000..db93301
+index 0000000..9858f30
 --- /dev/null
 +++ b/tests/host/usercontrol.cpp
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,164 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "control.h"
++#include "../../kernel/tcp_pcblist.h"
++#include <arpa/inet.h>
 +#include "udp_endpoint.h"
 +#include <cassert>
 +#include <unistd.h>
@@ -6081,7 +6546,39 @@ index 0000000..db93301
 +  close(pair[0]);close(pair[1]);
 +  puts("control: first packet size, non-consuming peek, complete and truncated records OK");
 +}
++static void listener_test(int family) {
++  using namespace idroid::tcp_pcblist;
++  struct Tuple {
++    int family;
++    uint8_t state;
++    uint16_t local_port,remote_port;
++    in6_addr local,remote;
++  } t{};
++  int fd=socket(family,SOCK_STREAM,0);assert(fd>=0);
++  sockaddr_storage ss{};
++  if (family==AF_INET) {
++    auto& a=reinterpret_cast<sockaddr_in&>(ss);
++    a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
++  } else {
++    auto& a=reinterpret_cast<sockaddr_in6&>(ss);
++    a.sin6_family=AF_INET6;a.sin6_addr=in6addr_loopback;
++  }
++  socklen_t len=family==AF_INET?sizeof(sockaddr_in):sizeof(sockaddr_in6);
++  assert(!bind(fd,reinterpret_cast<sockaddr*>(&ss),len));
++  assert(!getsockname(fd,reinterpret_cast<sockaddr*>(&ss),&len));
++  assert(!listener(fd,ss,t) && !visible(t));
++  assert(!listen(fd,1));
++  int alias=dup(fd);assert(alias>=0);close(fd);
++  assert(listener(alias,ss,t) && visible(t) && t.family==family && t.state==1);
++  assert(t.local_port && !t.remote_port && t.local.s6_addr[15]==1);
++  Record record(t,family==AF_INET6,42,501,1);
++  assert(!memcmp(record.bytes+18,&t.local_port,2) && record.bytes[Record::tcp+36]==1);
++  t.state=4;assert(!visible(t));t.remote_port=htons(443);assert(visible(t));
++  close(alias);assert(!listener(alias,ss,t));
++}
 +int main() {
++  listener_test(AF_INET);listener_test(AF_INET6);
++  puts("TCP listener: IPv4/6 bind, listen, dup, PCB, closed fd and missing peer OK");
 +  control_records();
 +  assert(!ControlIdentity{}.matches(0));
 +  ControlIdentity id{42};
@@ -6738,12 +7235,12 @@ index 0000000..852cec0
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..6aa229c
+index 0000000..cc29684
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,183 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
-+#include "path_query.h"
++#include "runtime.h"
 +#include "completion.h"
 +#include <cassert>
 +#include <cstdio>
@@ -6756,6 +7253,60 @@ index 0000000..6aa229c
 +  return b;
 +}
 +int main() {
++  {
++    Selection path{6,5,16384,0};
++    assert(!check_scope(5,7,path,7));
++    assert(check_scope(5,7,path,8)==ENETDOWN);
++    assert(check_scope(6,7,path,7)==ENETUNREACH);
++    assert(check_scope(5,7,{},7)==ENETUNREACH);
++    assert(check_scope(5,7,{4,5,0,0},7)==ENETUNREACH);
++    assert(check_scope(5,7,{3,0,0,EACCES},7)==EACCES);
++    Packet dst{16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0};
++    Interface pinned{};
++    Packet src=dst;src[2]=src[3]=0;
++    assert(check_source(pinned,src)==EADDRNOTAVAIL);
++    memcpy(&pinned.addr,src.data()+4,4);
++    assert(!check_source(pinned,src) && check_source(pinned,dst)==EOPNOTSUPP);
++    auto mapped=public_v6(src);
++    assert(!check_source(pinned,mapped));
++    Packet ip6(28);ip6[0]=28;ip6[1]=30;ip6[8]=253;
++    assert(check_source(pinned,ip6)==EADDRNOTAVAIL);
++    pinned.has6=true;pinned.addr6[0]=253;
++    assert(!check_source(pinned,ip6));
++    Packet b;number(b,10,3);
++    attr(b,21,Packet{'a','.','b'});
++    attr(b,22,dst);
++    attr(b,23,Packet{187,1,0,0});
++    FlowSelector s;unsigned field=0;
++    assert(!s.parse(b,field) && s.unit==3 && !strcmp(s.host,"a.b"));
++    s.slot=9;s.generation=2;
++    assert(!s.match(dst,3,9,2));
++    assert(s.match(dst,4,9,2)==EACCES);
++    assert(s.match(dst,3,9,3)==ENETDOWN && s.match(dst,3,10,2)==ENETDOWN);
++    dst[7]++;
++    assert(s.match(dst,3,9,2)==EACCES);
++    dst[7]--;dst[3]--;
++    assert(s.match(dst,3,9,2)==EACCES);
++    for (unsigned tag:{10,16,17,18,19,21,22,23,24,25,29,31,32,33,34,35,255}) {
++      Packet bad=b;number(bad,tag,3);
++      assert(s.parse(bad,field) && field==tag);
++    }
++    b.pop_back();assert(s.parse(b,field)==EINVAL);
++    for (unsigned af:{2,30}) {
++      Results::Record r{};
++      r.peer[0]=af==2?16:28;r.peer[1]=af;r.peer[3]=123;
++      uint8_t out[28]{};
++      assert(!r.endpoint(out,true) && out[0]==r.peer[0] && out[1]==af && !out[3]);
++      assert(r.endpoint(out,false)==ENOTCONN);
++      memcpy(r.local,r.peer,r.peer[0]);r.local[3]=42;
++      assert(!r.endpoint(out,true) && out[3]==42);
++      r.status=ECONNREFUSED;
++      assert(!r.endpoint(out,true) && r.endpoint(out,false)==ENOTCONN);
++      r.status=0;
++      assert(!r.endpoint(out,false) && out[3]==123);
++    }
++    puts("scoped connectx, selector target and generation, pending TCP local/peer split OK");
++  }
 +  auto policies=std::make_unique<PolicyTable>();
 +  Routes routes{};
 +  Available avail{7,1360,true,false};
@@ -6873,10 +7424,10 @@ index 0000000..6aa229c
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..bc55db4
+index 0000000..2e2c7df
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,282 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include <cassert>
@@ -7103,11 +7654,19 @@ index 0000000..bc55db4
 +    Packet dst={16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0};
 +    assert(relay.open(local[1],dst,true)==EACCES);
 +    assert(relay.open(local[1],dst,true,false,&other)==EACCES);
-+    assert(!relay.open(local[1],dst,true,false,&origin));
++    auto client=origin;
++    client.selector_unit=6;
++    assert(relay.open(local[1],dst,true,false,&client)==EACCES);
++    client.selector_unit=5;
++    strcpy(client.host,"a.b");
++    assert(!relay.open(local[1],dst,true,false,&client));
 +    uint8_t buf[256];
 +    auto msg=[&](){auto n=recv(control[1],buf,sizeof buf,MSG_DONTWAIT);assert(n>=8);return Bytes(buf,n);};
 +    auto request=msg();
-+    assert(request[0]==1 && request.size()>62);
++    assert(request[0]==1 && request.size()>79);
++    auto selector=request.subspan(request.size()-62-strlen(origin.ident)-5-17,17);
++    Packet expected;number(expected,10,5);attr(expected,21,Packet{'a','.','b'});
++    assert(std::equal(selector.begin(),selector.end(),expected.begin(),expected.end()));
 +    assert(request[request.size()-37]==32 && request[request.size()-12]==42);
 +    assert(request[request.size()-62]==24 && request[request.size()-57]==11);
 +    auto id=be32(request.subspan(4));
@@ -7283,10 +7842,10 @@ index 0000000..ae9d3f5
 +}
 diff --git a/tests/host/userstream.c b/tests/host/userstream.c
 new file mode 100644
-index 0000000..2239ffa
+index 0000000..a418f2c
 --- /dev/null
 +++ b/tests/host/userstream.c
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,156 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include <sys/socket.h>
 +#include <sys/wait.h>
@@ -7361,7 +7920,8 @@ index 0000000..2239ffa
 +    assert(!setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&size,sizeof size));
 +    const uint8_t a4[]={192,0,2,1},a6[16]={0xfd,[15]=1};
 +    s=stream_open(pair[1],v6?a6:a4,v6?16:4,1234);
-+    assert(s && !stream_local(s,local));
++    assert(s && stream_local(s,local)==(v6?28:16));
++    assert(local[1]==(v6?30:2) && (local[2] || local[3]));
 +    assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,datagrams));
 +    struct dgram_binding binding={.port=32123};
 +    binding.addr[0]=v6?0xfd:192;
