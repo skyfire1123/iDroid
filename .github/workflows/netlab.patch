@@ -221,10 +221,20 @@ index 85d9915..9dd89cd 100644
          }
          case fsevents::kClone: case fsevents::kWantCompact: case fsevents::kWantExtended:
 diff --git a/kernel/bsd_fs.cpp b/kernel/bsd_fs.cpp
-index eca51b7..45ae770 100644
+index eca51b7..9c297c6 100644
 --- a/kernel/bsd_fs.cpp
 +++ b/kernel/bsd_fs.cpp
-@@ -32,6 +32,7 @@
+@@ -9,6 +9,9 @@
+ #include <dirent.h>
+ #include <fcntl.h>
+ #include <linux/fs.h>
++#if __has_include(<linux/openat2.h>)
++#include <linux/openat2.h>
++#endif
+ #include <sys/file.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -32,6 +35,7 @@
  #include <unordered_set>
  
  #include "cred.h"
@@ -232,7 +242,7 @@ index eca51b7..45ae770 100644
  #include "commpage.h"
  #include "darwin.h"
  #include "diskimage.h"
-@@ -1512,11 +1513,8 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
+@@ -1512,11 +1516,8 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
  constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
  constexpr uint64_t kAttrMaxBuffer = 8192;
  // Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
@@ -242,11 +252,11 @@ index eca51b7..45ae770 100644
 -// was checked is not held until the file is changed. A call that asks for it is refused
 -// before anything is looked at, not answered as if the restriction held.
 +// A beneath lookup needs a pinned descriptor from the actual starting directory.
-+// Only the single-child setattrlistat case below can guarantee this here.
++// For nested names use a single kernel-enforced beneath lookup.
  constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
  
  // Read-only fsctl queries must also work with a full descriptor table.
-@@ -2053,13 +2051,21 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
+@@ -2053,13 +2054,21 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
    if (write) {
      if (sandbox::host_path_denied(hp, true)) return Sys::fail(d::EPERM_);
      if (d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
@@ -271,7 +281,7 @@ index eca51b7..45ae770 100644
      return host(setxattr(file, name, buf + 2, a.size - 3, 0));
    }
    uint64_t cap;
-@@ -2097,6 +2103,9 @@ Sys quarantine_file(uint32_t call, uint64_t arg) {
+@@ -2097,6 +2106,9 @@ Sys quarantine_file(uint32_t call, uint64_t arg) {
      if (held < 0) return Sys::fail(d::err(errno));
    }
    Sys r = quarantine_attr(held, write, args);
@@ -281,7 +291,7 @@ index eca51b7..45ae770 100644
    close(held);
    return r;
  }
-@@ -4114,14 +4123,42 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
+@@ -4114,14 +4126,59 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
        bool isat = n == B_setattrlistat;
        int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
        uint64_t opts = isat ? a[5] : a[4];
@@ -296,13 +306,30 @@ index eca51b7..45ae770 100644
        char name[kDarwinPathMax];
        if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
 +      if (beneath) {
-+        // A single name can be opened atomically beneath the caller's fd on
-+        // Android versions without openat2. Never expand a link in this path.
-+        if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
++        // cp -Rp into an existing directory supplies nested relative names.
++        // Keep the final inode pinned for all permission checks and updates.
++        if (!*name || *name=='/' || !strcmp(name, ".") || !strcmp(name, "..")) {
 +          *out = Sys::fail(d::ENOTSUP_);
 +          return true;
 +        }
-+        int held = openat(static_cast<int>(dirfd), name, O_PATH | O_CLOEXEC | O_NOFOLLOW);
++        constexpr int flags=O_PATH | O_CLOEXEC | O_NOFOLLOW;
++        int held=-1;
++        if (!strchr(name,'/')) {
++          held=openat(static_cast<int>(dirfd),name,flags);
++        } else {
++#if defined(SYS_openat2) && defined(RESOLVE_BENEATH) && defined(RESOLVE_NO_SYMLINKS)
++          // Same host restriction as path.cpp direct_lookup. Never retry
++          // a rejected lookup with plain multi-component openat.
++          if (!d::g_macos_ssv) { *out=Sys::fail(d::ENOTSUP_);return true; }
++          struct open_how how{};
++          how.flags=flags;
++          how.resolve=RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
++          held=static_cast<int>(syscall(SYS_openat2,static_cast<int>(dirfd),name,&how,sizeof how));
++          if (held<0 && errno==ENOSYS) { *out=Sys::fail(d::ENOTSUP_);return true; }
++#else
++          *out=Sys::fail(d::ENOTSUP_);return true;
++#endif
++        }
 +        if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
 +        *out = [&]() -> Sys {
 +          struct stat st;
@@ -533,7 +560,7 @@ index b44c15c..f04132a 100644
    if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
    auto answer = [&](const auto& v) {
 diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
-index b4da9a3..a645425 100644
+index b4da9a3..db60e43 100644
 --- a/kernel/bsd_net.cpp
 +++ b/kernel/bsd_net.cpp
 @@ -1,6 +1,11 @@
@@ -649,7 +676,22 @@ index b4da9a3..a645425 100644
      if (!peer.write(h.name, &h.name_len)) {
        close_raw_rights();
        return Sys::fail(d::EFAULT_);
-@@ -3872,6 +3933,22 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
+@@ -3731,7 +3792,13 @@ Sys open_socket(int domain, int type, int protocol) {
+   if (domain == 32 && protocol == 2) {
+     // Keep the other end of the inert kernel control socket outside the guest's fd range.
+     int pair[2];
+-    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return Sys::fail(d::err(errno));
++    // The kernel control id is learned at connect time. Preserve record
++    // boundaries while allowing a worker to observe the last fileport close.
++    int transport=SOCK_DGRAM;
++#ifdef IDROID_USERNET
++    if (d::g_macos_ssv) transport=SOCK_SEQPACKET;
++#endif
++    if (socketpair(AF_UNIX, transport, 0, pair)) return Sys::fail(d::err(errno));
+     int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
+     close(pair[1]);
+     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
+@@ -3872,6 +3939,22 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
  }
  
  Sys connect_socket(int fd, Address& dst) {
@@ -672,7 +714,7 @@ index b4da9a3..a645425 100644
    if (int e = route_carplay(fd, dst)) {
      kevent::socket_ready(fd);
      return Sys::fail(e);
-@@ -3936,6 +4013,10 @@ Sys option_result(const uint64_t* a, const T& value) {
+@@ -3936,6 +4019,10 @@ Sys option_result(const uint64_t* a, const T& value) {
  Sys socket_error(int fd, const uint64_t* a) {
    socklen_t n = 0;
    if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
@@ -683,7 +725,7 @@ index b4da9a3..a645425 100644
    int value = 0;
    socklen_t size = sizeof value;
    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-@@ -4417,6 +4498,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4417,6 +4504,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      }
      return Sys::ok();
    }
@@ -717,17 +759,28 @@ index b4da9a3..a645425 100644
    // Local (AF_UNIX) peer identity options: Darwin SOL_LOCAL (0) LOCAL_PEERCRED (1),
    // LOCAL_PEERPID (2), LOCAL_PEEREPID (3), LOCAL_PEERTOKEN (6). Exclude emulated
    // AF_ROUTE and lo_convert loopback sockets, which share AF_UNIX on the host.
-@@ -4430,6 +4538,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4430,6 +4544,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
    // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
    // such as libuv use it to decide how those descriptors carry stdio.
    const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
 +#ifdef IDROID_USERNET
-+  if (type_query && usernet::datagram_peer(fd)) return option_result(a,uint32_t(2));
++  if (type_query) {
++    if (usernet::datagram_peer(fd) || usernet::address(fd,ctl_addr))
++      return option_result(a,uint32_t(2));
++    // Hide the host transport also before connect and for inert controls.
++    bool registered=false;
++    {
++      std::lock_guard<std::mutex> guard(g_ctl_lock);
++      for (const auto& s:g_ctl_sockets)
++        if (s.fd==fd) {registered=true;break;}
++    }
++    if (registered) return option_result(a,uint32_t(2));
++  }
 +#endif
    const bool route_type = type_query && net_route_fd(fd);
    // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
    // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0; SwiftNIO
-@@ -4937,6 +5048,9 @@ constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (
+@@ -4937,6 +5065,9 @@ constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (
  // each open description owns its clients and flows. Its eventfd stays readable
  // as long as any client has an unread result.
  struct NecpClient {
@@ -737,7 +790,7 @@ index b4da9a3..a645425 100644
    uint8_t id[16];
    bool read;
    bool offered;      // another process may claim it (necp_offer)
-@@ -4960,6 +5074,9 @@ struct NecpState {
+@@ -4960,6 +5091,9 @@ struct NecpState {
    NetworkRoute route;
    uint32_t generation = 1;
    uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
@@ -747,7 +800,7 @@ index b4da9a3..a645425 100644
    NecpClient client[4096];
    NecpFlow flow[16384];
    std::span<NecpClient> clients() { return {client, nclients.load()}; }
-@@ -5273,6 +5390,9 @@ void refresh_route() {
+@@ -5273,6 +5407,9 @@ void refresh_route() {
    }
    // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
    const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
@@ -757,7 +810,7 @@ index b4da9a3..a645425 100644
    uint32_t generation = 0;
    bool changed = false;
    for (auto& desc : g_necp) {
-@@ -5280,6 +5400,9 @@ void refresh_route() {
+@@ -5280,6 +5417,9 @@ void refresh_route() {
      shm::Hold hold(state.lock);
      necp_withdraw_claimed(state, desc.fds.front().number);
      bool different = state.route != route || state.dns_hash != dns_hash;
@@ -767,7 +820,7 @@ index b4da9a3..a645425 100644
      changed |= different || (generation && generation != state.generation);
      generation = std::max(generation, state.generation + different);
    }
-@@ -5287,8 +5410,14 @@ void refresh_route() {
+@@ -5287,8 +5427,14 @@ void refresh_route() {
    for (auto& desc : g_necp) {
      auto& state = *desc.state;
      shm::Hold hold(state.lock);
@@ -784,7 +837,7 @@ index b4da9a3..a645425 100644
      state.route = route;
      state.dns_hash = dns_hash;
      state.generation = generation;
-@@ -5407,9 +5536,34 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5407,9 +5553,34 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    };
    auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
    // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
@@ -822,7 +875,7 @@ index b4da9a3..a645425 100644
    if (to.loopback) {          // whatever Android's network does
      put32(5, 1);                        // INTERFACE_INDEX: lo0
      const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
-@@ -5429,7 +5583,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5429,7 +5600,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    }
    return n;
  }
@@ -832,7 +885,7 @@ index b4da9a3..a645425 100644
  
  // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
  // unique id. 0: none. A value shorter than the id is not one, as in XNU.
-@@ -5493,6 +5648,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
+@@ -5493,6 +5665,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
    start_route_watch();  // subscribe before sampling
    refresh_route();
    shm::Hold hold(state.lock);
@@ -842,7 +895,7 @@ index b4da9a3..a645425 100644
    state.client[state.nclients] = client;
    ++state.nclients;
    for (const auto& f : flows)
-@@ -5568,6 +5726,15 @@ Sys necp_action(const uint64_t* a) {
+@@ -5568,6 +5743,15 @@ Sys necp_action(const uint64_t* a) {
        uint32_t ftype = cp ? 3u : state.route.functional_type();
        iface = {"en0", kInterfaceIndex, state.generation, ftype, 0, flags, 1500};
      }
@@ -858,7 +911,7 @@ index b4da9a3..a645425 100644
      else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
      else return Sys::fail(d::ENOENT_);
      if (!copy_out(buf_addr, &iface, sizeof iface) ||
-@@ -5604,6 +5771,9 @@ Sys necp_action(const uint64_t* a) {
+@@ -5604,6 +5788,9 @@ Sys necp_action(const uint64_t* a) {
      case 1: {  // ADD
        if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
        NecpClient c{};
@@ -868,7 +921,7 @@ index b4da9a3..a645425 100644
        if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
        c.id[9] &= ~1;
        c.nparams = static_cast<uint16_t>(size);
-@@ -6080,6 +6250,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
+@@ -6080,6 +6267,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
  }
  
  bool net_is_internal_fd(int fd) {
@@ -878,7 +931,7 @@ index b4da9a3..a645425 100644
    if (fd < 0) return false;
    {
      std::lock_guard<std::mutex> lock(g_necp_lock);
-@@ -6113,6 +6286,9 @@ void net_fd_received(int fd) {
+@@ -6113,6 +6303,9 @@ void net_fd_received(int fd) {
  }
  
  void net_fd_closed(int fd) {
@@ -888,7 +941,7 @@ index b4da9a3..a645425 100644
    bluetooth::audio::closed(fd);
    set_inert_ctl(fd, false);
    clear_local_dgram(fd);
-@@ -6506,13 +6682,32 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6506,13 +6699,32 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        Address addr;
        int e = addr.read(a[1], a[2], n == B_bind);
        uint8_t fam = 0;
@@ -924,7 +977,7 @@ index b4da9a3..a645425 100644
          *out = Sys::ok();  // PF_SYSTEM control socket
        } else if (e) *out = Sys::fail(e);
        else {
-@@ -6525,6 +6720,26 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6525,6 +6737,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -941,7 +994,12 @@ index b4da9a3..a645425 100644
 +        }
 +      }
 +      uint32_t ctl[8]{};
-+      if (n==B_getsockname && usernet::address(fd,ctl)) {
++      // XNU ctl_peeraddr returns sockaddr_ctl including the assigned unit.
++      // A bound utun has no peer until connect, so leave that path alone.
++      if ((n==B_getsockname || n==B_getpeername) && usernet::address(fd,ctl) &&
++          (n==B_getsockname || ctl[1]==usernet::divert)) {
++        if (ctl[1]==usernet::divert)
++          ::idroid::logf("usernet: divert %s unit=%u",n==B_getpeername?"peer":"local",ctl[2]);
 +        uint32_t cap=0,length=sizeof ctl;
 +        *out=copy_in(&cap,a[2],4) && copy_out(a[1],ctl,std::min(cap,length)) &&
 +             copy_out(a[2],&length,4) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -951,7 +1009,7 @@ index b4da9a3..a645425 100644
        bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
        uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
        if (!recv || dst) {
-@@ -6536,6 +6751,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6536,6 +6773,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        }
        Address addr;
        ssize_t r;
@@ -971,7 +1029,7 @@ index b4da9a3..a645425 100644
        if (recv) {
          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
            if (!is_icmp_v4_fd(fd)) {
-@@ -6620,6 +6848,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6620,6 +6870,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          }
          if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
        }
@@ -982,7 +1040,7 @@ index b4da9a3..a645425 100644
        if (r >= 0 && dst && !addr.write_guest(dst, len)) {
          *out = Sys::fail(d::EFAULT_);
          return true;
-@@ -6641,10 +6873,28 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6641,10 +6895,28 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        }
        Address addr;
        int e = a[4] ? addr.read(a[4], a[5]) : 0;
@@ -998,7 +1056,7 @@ index b4da9a3..a645425 100644
 +        }
 +#endif
 +        if (addressed) e = lo_route(fd, addr, false, &done);
-+      }
+       }
 +#ifdef IDROID_USERNET
 +      if (auto limit=e?0:usernet::multi_limit(fd)) {
 +        if (a[2] && !vm::range_in_guest(a[1],a[2])) { *out=Sys::fail(d::EFAULT_);return true; }
@@ -1007,12 +1065,12 @@ index b4da9a3..a645425 100644
 +        threads::BlockingGuard bg(!(flags&MSG_DONTWAIT) && threads::fd_may_block(fd));
 +        *out=host(usernet::udp_record(fd,&v,1,flags,false,a[4]?&addr.storage:nullptr,limit));
 +        return true;
-       }
++      }
 +#endif
        if (!e && is_icmp_v4_fd(fd)) {
          if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
          std::vector<uint8_t> flat(a[2]);
-@@ -6654,7 +6904,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6654,7 +6926,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
            sr = icmp_send_packet(fd, flat.data(), flat.size(), sflags,
@@ -1021,7 +1079,7 @@ index b4da9a3..a645425 100644
          }
          *out = host(sr);
          return true;
-@@ -6667,14 +6917,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6667,14 +6939,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          uint8_t hdr8[8];
          if (copy_in(hdr8, a[1], sizeof hdr8)) {
            icmp6_note_send(fd, hdr8, sizeof hdr8,
@@ -1038,7 +1096,7 @@ index b4da9a3..a645425 100644
          iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
          ssize_t mdns_r = -1;
          int mdns_e = 0;
-@@ -6706,8 +6956,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6706,8 +6978,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                             SYS_sendmsg, fd, reinterpret_cast<long>(&msg), send_mode.host_flags))
                       : sendmsg(fd, &msg, send_mode.host_flags);
          }
@@ -1049,7 +1107,7 @@ index b4da9a3..a645425 100644
          return pthread_cancel::use_cancel_syscall()
                     ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
                           SYS_sendto, fd, static_cast<long>(a[1]), static_cast<long>(a[2]),
-@@ -6720,11 +6970,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6720,11 +6992,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(send_mode.may_block);
            r = send();
@@ -1063,7 +1121,7 @@ index b4da9a3..a645425 100644
        return true;
      }
      case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
-@@ -6784,6 +7034,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6784,6 +7056,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
      case B_getsockopt: case B_setsockopt:
        *out = socket_option(fd, a, n == B_getsockopt);
        return true;
@@ -1449,10 +1507,10 @@ index 0000000..2776a41
 +}
 diff --git a/kernel/usernet/control.h b/kernel/usernet/control.h
 new file mode 100644
-index 0000000..d5d8c87
+index 0000000..0a7d28c
 --- /dev/null
 +++ b/kernel/usernet/control.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,44 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Darwin sockaddr_ctl (sys/kern_control.h). Reserve the one available
@@ -1460,6 +1518,14 @@ index 0000000..d5d8c87
 +#include <cerrno>
 +#include <cstdint>
 +namespace usernet {
++// A fileport/SCM_RIGHTS transfer preserves the socket, not its pid/fd.
++// A zero cookie is never a usable identity, even on the original fd.
++struct DivertIdentity {
++  uint64_t cookie=0;
++  bool matches(uint64_t candidate) const {
++    return cookie!=0 && cookie==candidate;
++  }
++};
 +struct Binding {
 +  int owner=0,fd=-1;
 +  uint32_t unit=0;
@@ -2635,10 +2701,10 @@ index 0000000..646e693
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..5a40c25
+index 0000000..84b76c1
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,776 @@
+@@ -0,0 +1,793 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// One active utun and one divert group per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -2677,6 +2743,7 @@ index 0000000..5a40c25
 +namespace {
 +struct Job { uint64_t key=0,cookie=0,deadline=0; unsigned reserved=0; uint8_t sa[28]{}; bool udp=false,multi=false; dgram_binding binding{}; Origin origin{}; };
 +struct Control {
++  DivertIdentity identity{};
 +  pid_t owner=0;
 +  bool usable=false;
 +  int fd=-1;
@@ -2750,7 +2817,7 @@ index 0000000..5a40c25
 +}
 +void clear_locked(bool proxy) {
 +  auto& c=control(proxy);
-+  c.fd=-1;c.owner=0;c.usable=false;
++  c.fd=-1;c.owner=0;c.usable=false;c.identity={};
 +  if (!proxy) {
 +    state->routes={};
 +    state->config={};
@@ -2824,6 +2891,8 @@ index 0000000..5a40c25
 +      if (c.owner!=getpid() || c.generation!=w->generation ||
 +          (!w->proxy && current!=state->revision)) usable=false;
 +      else if (c.usable!=usable) {
++        if (w->proxy)
++          idroid::logf("usernet: divert generation=%u unit=%u usable=%d",c.generation,c.unit,usable);
 +        c.usable=usable;
 +        ++state->epoch;
 +      }
@@ -2848,9 +2917,15 @@ index 0000000..5a40c25
 +      continue;
 +    }
 +    if (exiting) break;
-+    pollfd p{w->peer,POLLIN,0};
-+    poll(&p,ready?1:0,r->count()?2:20);
-+    if (p.revents&(POLLERR|POLLNVAL|POLLHUP)) break;
++    // Watch for HUP even if group parsing failed. Never poll unread
++    // records on a disabled channel or leave the next attach permanently busy.
++    pollfd p{w->peer,static_cast<short>(ready?POLLIN:0),0};
++    poll(&p,1,r->count()?2:20);
++    if (p.revents&(POLLERR|POLLNVAL|POLLHUP)) {
++      if (w->proxy)
++        idroid::logf("usernet: divert generation=%u peer events=%x",w->generation,unsigned(p.revents));
++      break;
++    }
 +  }
 +  r.reset();
 +  idroid::logf("usernet: detached proxy=%d generation=%u",w->proxy,w->generation);
@@ -2903,6 +2978,8 @@ index 0000000..5a40c25
 +int attach(int fd,int peer,uint32_t type,uint32_t unit) {
 +  if (!state || peer<0 || (type!=utun && type!=divert)) return ENOTSUP;
 +  const bool proxy=type==divert;
++  const auto cookie=proxy?socket_id(fd):0;
++  if (proxy && !cookie) return ENOTSUP;
 +  if (proc::cred().euid!=0) return EPERM;
 +  char value[128]{};
 +  if (proxy && !trap::entitlement(g_exe_path,"com.apple.private.necp.policies",value,sizeof value)) return EPERM;
@@ -2930,6 +3007,7 @@ index 0000000..5a40c25
 +    state->routes={};
 +    ++state->revision;
 +  }
++  c.identity.cookie=cookie;
 +  c.usable=false;c.owner=getpid();c.fd=fd;c.unit=unit;++c.generation;
 +  workers[proxy]=handle;
 +  auto *w=new Worker{proxy,handle,c.generation};
@@ -3013,7 +3091,9 @@ index 0000000..5a40c25
 +  }
 +  for (bool proxy:{false,true}) {
 +    auto& c=control(proxy);
-+    if (c.owner!=getpid() || c.fd!=fd) continue;
++    if (proxy) {
++      if (!c.owner || !c.identity.matches(socket_id(fd))) continue;
++    } else if (c.owner!=getpid() || c.fd!=fd) continue;
 +    control_address(out,proxy?divert:utun,c.unit);
 +    return true;
 +  }
@@ -3028,14 +3108,18 @@ index 0000000..5a40c25
 +    return fail(EPERM);
 +  const auto pid=getpid();
 +  if (opening) {
-+    if (a[0]) return fail(ENOTSUP);
++    // XNU necp_session_open ignores its reserved flags argument. Keep
++    // credential and entitlement checks above for every session.
 +    Hold lock(trap::g_open_lock);
 +    int fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
 +    if (fd<0) return fail(errno);
 +    shm::Hold guard(state->lock);
 +    for (auto& g:state->policies.groups)
 +      if (g.key.pid && kill(g.key.pid,0)<0 && errno==ESRCH) g.key={};
-+    if (int e=state->policies.open(pid,fd)) {close(fd);return fail(e);}
++    if (int e=state->policies.open(pid,fd)) {
++      idroid::logf("usernet: policy open failed errno=%d",e);
++      close(fd);return fail(e);
++    }
 +    state->active.store(true);
 +    return Sys::ok(fd);
 +  }
@@ -3046,7 +3130,7 @@ index 0000000..5a40c25
 +  uint32_t op=uint32_t(a[1]);
 +  shm::Hold guard(state->lock);
 +  if (int e=state->policies.action(pid,fd,op,in,out,a[5])) {
-+    if (e!=EBADF) idroid::logf("usernet: policy action=%u length=%zu errno=%d",op,in.size(),e);
++    idroid::logf("usernet: policy fd=%d action=%u length=%zu errno=%d",fd,op,in.size(),e);
 +    return fail(e);
 +  }
 +  if (op==4) ++state->epoch;
@@ -3072,10 +3156,9 @@ index 0000000..5a40c25
 +    state->policies.close(getpid(),fd);
 +    refresh_locked();
 +  }
-+  for(bool proxy:{false,true}) {
-+    auto& c=control(proxy);
-+    if (c.owner==getpid() && c.fd==fd) clear_locked(proxy);
-+  }
++  // The original divert fd can close before the provider receives its
++  // fileport. Only the worker observes the last endpoint close (POLLHUP).
++  if (state->tun.owner==getpid() && state->tun.fd==fd) clear_locked(false);
 +}
 +bool name(int fd,char (&out)[16]) {
 +  if (!state || !state->active.load()) return false;
@@ -3765,10 +3848,10 @@ index 0000000..10a929e
 +#endif
 diff --git a/kernel/usernet/table.h b/kernel/usernet/table.h
 new file mode 100644
-index 0000000..1880746
+index 0000000..e6ac1c0
 --- /dev/null
 +++ b/kernel/usernet/table.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,108 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -3782,7 +3865,8 @@ index 0000000..1880746
 +  struct Slot {uint32_t id=0;Rule rule{};uint16_t size=0;uint8_t raw[256]{};};
 +  struct Set {unsigned priority=10,count=0;Slot slots[64]{};};
 +  struct Group {Entry key;Set draft,applied;};
-+  Group groups[8]{};
++  // nesessionmanager opens separate sessions per priority and service.
++  Group groups[32]{};
 +  Group *get(int pid,int fd) {
 +    if (pid<=0 || fd<0) return nullptr;
 +    for (auto& g:groups) if(g.key.pid==pid && g.key.fd==fd) return &g;
@@ -3802,6 +3886,10 @@ index 0000000..1880746
 +    out.clear();
 +    auto *g=get(pid,fd);
 +    if (!g) return EBADF;
++    // NECP_SESSION_ACTION_LOCK_SESSION_TO_PROC (XNU bsd/net/necp.h).
++    // get() already enforces the creating pid on every operation, even
++    // before this request. Never allow a foreign pid to take ownership.
++    if (op==8) return in.empty()?0:EINVAL;
 +    auto& s=g->draft;
 +    if (op==1) {
 +      auto rule=Rule::decode(in);
@@ -4496,17 +4584,69 @@ index 0000000..a29f5e9
 +}
 diff --git a/tests/host/usercontrol.cpp b/tests/host/usercontrol.cpp
 new file mode 100644
-index 0000000..03e6d1a
+index 0000000..87059a7
 --- /dev/null
 +++ b/tests/host/usercontrol.cpp
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,107 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "control.h"
 +#include "udp_endpoint.h"
 +#include <cassert>
++#include <initializer_list>
 +#include <cstdio>
 +using namespace usernet;
++#ifdef __linux__
++#include <poll.h>
++#include <unistd.h>
++#include <sys/socket.h>
++static uint64_t cookie(int fd) {
++  uint64_t id=0;
++  socklen_t len=sizeof id;
++  assert(!getsockopt(fd,SOL_SOCKET,SO_COOKIE,&id,&len) && len==sizeof id && id);
++  return id;
++}
++static void transfer_test() {
++  int ctl[2],carrier[2];
++  assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,ctl));
++  assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,carrier));
++  DivertIdentity owner{cookie(ctl[0])};
++  alignas(cmsghdr) unsigned char buf[CMSG_SPACE(sizeof(int))]{};
++  char byte='x';
++  iovec iov{&byte,1};
++  msghdr msg{};
++  msg.msg_iov=&iov;msg.msg_iovlen=1;
++  msg.msg_control=buf;msg.msg_controllen=sizeof buf;
++  auto *c=CMSG_FIRSTHDR(&msg);
++  c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;c->cmsg_len=CMSG_LEN(sizeof(int));
++  memcpy(CMSG_DATA(c),&ctl[0],sizeof(int));
++  assert(sendmsg(carrier[0],&msg,0)==1);
++  close(ctl[0]);
++  // Reuse the creator's fd while the control is in transit.
++  assert(dup2(carrier[0],ctl[0])==ctl[0]);
++  assert(!owner.matches(cookie(ctl[0])));
++  pollfd p{ctl[1],POLLIN,0};
++  assert(!poll(&p,1,0));
++  memset(buf,0,sizeof buf);
++  assert(recvmsg(carrier[1],&msg,0)==1 && !(msg.msg_flags&MSG_CTRUNC));
++  c=CMSG_FIRSTHDR(&msg);
++  assert(c && c->cmsg_type==SCM_RIGHTS && c->cmsg_len==CMSG_LEN(sizeof(int)));
++  int received=-1;
++  memcpy(&received,CMSG_DATA(c),sizeof(int));
++  assert(received!=ctl[0] && owner.matches(cookie(received)));
++  assert(send(received,"ab",2,0)==2 && send(received,"c",1,0)==1);
++  assert(recv(ctl[1],buf,sizeof buf,0)==2 && recv(ctl[1],buf,sizeof buf,0)==1);
++  close(received);
++  assert(poll(&p,1,1000)==1 && (p.revents&POLLHUP));
++  for (int fd:{ctl[0],ctl[1],carrier[0],carrier[1]}) close(fd);
++}
++#endif
 +int main() {
++  assert(!DivertIdentity{}.matches(0));
++  DivertIdentity id{42};
++  assert(id.matches(42) && !id.matches(0) && !id.matches(43));
++#ifdef __linux__
++  transfer_test();
++#endif
 +  sockaddr_in a{};
 +  a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(0xc0000201);a.sin_port=htons(1234);
 +  sockaddr_storage peer{},other{};
@@ -5274,10 +5414,10 @@ index 0000000..dcedd6a
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..e85fc11
+index 0000000..9283e9f
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,114 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include <cassert>
@@ -5295,7 +5435,12 @@ index 0000000..e85fc11
 +  }
 +  Relay relay;
 +  int control[2],local[2],tun[2];
++#ifdef __linux__
++  // The Android control worker must preserve GROUP_INIT and APP_MAP records.
++  assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,control));
++#else
 +  assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,control));
++#endif
 +  assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,tun));
 +  assert(relay.attach_provider(control[0]));
 +  assert(!relay.attach_provider(control[0]) && !relay.provider_ready());
@@ -5639,10 +5784,10 @@ index 0000000..2239ffa
 +}
 diff --git a/tests/host/usertable.cpp b/tests/host/usertable.cpp
 new file mode 100644
-index 0000000..b5fd7b2
+index 0000000..ceb6fcf
 --- /dev/null
 +++ b/tests/host/usertable.cpp
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,63 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "table.h"
 +#include <cassert>
@@ -5655,6 +5800,11 @@ index 0000000..b5fd7b2
 +  Packet sa={16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0},out,id;
 +  assert(!t->open(10,5) && !t->open(11,5));
 +  assert(t->action(12,5,1,in,out,4)==EBADF);
++  assert(!t->action(10,5,8,{},out,0));
++  assert(t->action(12,5,8,{},out,0)==EBADF);
++  assert(t->action(10,5,8,in,out,0)==EINVAL);
++  for(int fd=10;fd<26;++fd) assert(!t->open(10,fd));
++  for(int fd=10;fd<26;++fd) t->close(10,fd);
 +  assert(!t->action(10,5,1,in,id,4) && id.size()==4);
 +  assert(t->match(sa,6).action==Decision::unmatched);
 +  assert(!t->action(10,5,4,{},out,0) && t->match(sa,6).unit==7);
