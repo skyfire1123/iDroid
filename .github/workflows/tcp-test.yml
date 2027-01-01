@@ -49,6 +49,7 @@ jobs:
           bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           "$bt/apksigner" verify base.apk
           dst=$(python3 scripts/netlab-package.py)
+          install -Dm644 kernel/display_link.h "$dst/kernel/display_link.h"
           mkdir -p "$dst/build/apk"
           unzip -q base.apk 'lib/*' 'assets/*' -d "$dst/build/apk"
           libs="$dst/build/apk/lib/arm64-v8a"
@@ -63,7 +64,7 @@ jobs:
           "${cc}++" -std=c++20 -static-libstdc++ -O2 -I kernel/usernet tests/host/userpolicy.cpp -o "$libs/libpolicycheck.so"
           cp work/lwip/COPYING "$dst/build/apk/assets/lwip-license.txt"
           printf 'name=0.15.1-netlab-dev\ncode=%d\n' "$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))" > "$dst/build/apk/version.properties"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "platforms;android-37.2"
           (cd "$dst" && ./gradlew --no-daemon :app:assembleRelease)
           mkdir -p out
           apk=out/NetLab-dev-unsigned.apk
