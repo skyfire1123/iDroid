@@ -6,6 +6,7 @@ on:
     paths: [.github/workflows/tcp-test.yml, .github/workflows/netlab.patch]
 permissions:
   contents: read
+  actions: read
 jobs:
   test-apk:
     if: github.repository == 'skyfire1123/iDroid'
@@ -41,18 +42,26 @@ jobs:
           scripts/build-fwprep.sh android
           mkdir -p lib/arm64-v8a
           "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug -o lib/arm64-v8a/libikernel.so build/android/ikernel
-      - name: Verify upstream beta for 6f3c0a6f and build independent Android app
+      # Fixed input from the verified 0d2eac9 build. Fail if the artifact expires.
+      - name: Download matching 6f3c0a6f resources from NetLab 1301
+        uses: actions/download-artifact@v4
+        with:
+          name: NetLab-dev-unsigned
+          path: previous
+          github-token: ${{ github.token }}
+          run-id: 53134150730
+      - name: Verify pinned resources and build independent Android app
         run: |
           set -eu
-          curl -fLSs --retry 3 https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk -o base.apk
-          echo '9d732e8ec4f9604e1bbdb4db5901083fb2008da73ed7c871b28f6686547cab9f  base.apk' | sha256sum -c -
+          cp previous/NetLab-dev-unsigned.apk base.apk
+          echo '34f298d998ebaf04e1046843d03a9237d6b28afa1099571174d345e33544eaf1  base.apk' | sha256sum -c -
+          test "$(unzip -p base.apk assets/revision.txt)" = 6f3c0a6fb2c441aaaad75e03e4f7aa39dda46127
           bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$bt/apksigner" verify base.apk
           dst=$(python3 scripts/netlab-package.py)
           install -Dm644 kernel/display_link.h "$dst/kernel/display_link.h"
           mkdir -p "$dst/build/apk"
           # ART profiles refer to the old DEX. AGP regenerates both for the new app.
-          unzip -q base.apk 'lib/*' 'assets/*' -x 'assets/dexopt/baseline.prof' 'assets/dexopt/baseline.profm' -d "$dst/build/apk"
+          unzip -q base.apk 'lib/*' 'assets/*' -x 'assets/dexopt/baseline.prof' 'assets/dexopt/baseline.profm' 'lib/*/lib*check.so' 'lib/*/libikernel.so' 'lib/*/libfwprep.so' 'lib/*/libidroidpanel.so' -d "$dst/build/apk"
           libs="$dst/build/apk/lib/arm64-v8a"
           cp lib/arm64-v8a/libikernel.so "$libs/"
           cp build/android/fwprep "$libs/libfwprep.so"
@@ -84,7 +93,7 @@ jobs:
                   if n in ('assets/dexopt/baseline.prof','assets/dexopt/baseline.profm'):
                       assert len(b.read(n))>0,n
                       continue
-                  if n.startswith(('lib/','assets/')) and not n.endswith(('/libikernel.so','/libfwprep.so','/libidroidpanel.so','/')):
+                  if n.startswith(('lib/','assets/')) and not n.endswith(('/libikernel.so','/libfwprep.so','/libidroidpanel.so','/libflowcheck.so','/libpolicycheck.so','/liblinkcheck.so','/')):
                       assert a.read(n)==b.read(n),n
               for so in ('liblinkcheck.so','libpolicycheck.so','libflowcheck.so','libidroidpanel.so'):
                   assert b.read('lib/arm64-v8a/'+so)[:4]==b'\x7fELF'
