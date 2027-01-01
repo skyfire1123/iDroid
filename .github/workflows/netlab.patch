@@ -2273,10 +2273,10 @@ index 0000000..d8efab7
 +}
 diff --git a/kernel/usernet/policy.h b/kernel/usernet/policy.h
 new file mode 100644
-index 0000000..7140e0f
+index 0000000..a1845fb
 --- /dev/null
 +++ b/kernel/usernet/policy.h
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,183 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// NECP policy TLV layout and constants: XNU bsd/net/necp.h. Host order on
@@ -2303,7 +2303,7 @@ index 0000000..7140e0f
 +  return suffix>=UINT32_MAX?0:uint32_t(suffix+1);
 +}
 +struct Decision {
-+  enum Action { unmatched, pass, drop, divert, tunnel } action;
++  enum Action { unmatched, pass, drop, divert, tunnel, skip } action;
 +  uint32_t unit;
 +};
 +// Darwin dual-stack sockets can carry an IPv4 peer in an IPv6 sockaddr.
@@ -2336,11 +2336,14 @@ index 0000000..7140e0f
 +struct Client {
 +  uint32_t pid=0,uid=0;
 +  std::array<uint8_t,16> image{};
++  uint32_t version=0;
++  bool platform=false;
 +};
 +struct Rule {
 +  Client client{};
 +  bool by_pid=false,by_uid=false,by_image=false,by_real=false;
-+  bool scoped() const {return by_pid || by_uid || by_image || by_real;}
++  bool all_interfaces=false,platform=false,delegate_platform=false;
++  bool scoped() const {return platform || delegate_platform || by_pid || by_uid || by_image || by_real;}
 +  uint32_t order=0;
 +  Decision result{Decision::unmatched,0};
 +  uint16_t protocol=0,port=0;
@@ -2362,9 +2365,16 @@ index 0000000..7140e0f
 +        r.order=le32(v);
 +        ordered=true;
 +      } else if (type==3 && size>=2 && !all && v[1]==0) {
-+        if (!v[0] && size==2 && !r.protocol && !r.length && !r.scoped()) all=true;
-+        else if (v[0]==6 && size==6 && !r.by_pid && le32(v.subspan(2))) {
++        if (!v[0] && size==2 && !r.protocol && !r.length && !r.scoped() && !r.all_interfaces) all=true;
++        else if (v[0]==6 && (size==6 || size==10) && !r.by_pid && le32(v.subspan(2))) {
 +          r.by_pid=true;r.client.pid=le32(v.subspan(2));
++          if (size==10) r.client.version=le32(v.subspan(6));
++        } else if (v[0]==8 && size==2 && !r.all_interfaces) {
++          r.all_interfaces=true;
++        } else if (v[0]==27 && size==2 && !r.platform) {
++          r.platform=true;
++        } else if (v[0]==32 && size==2 && !r.delegate_platform) {
++          r.delegate_platform=true;
 +        } else if (v[0]==7 && size==6 && !r.by_uid) {
 +          r.by_uid=true;r.client.uid=le32(v.subspan(2));
 +        } else if ((v[0]==1 || v[0]==2) && size==18) {
@@ -2390,17 +2400,22 @@ index 0000000..7140e0f
 +        } else return {};
 +      } else if (type==4 && !r.result.action && size) {
 +        if (size==1 && v[0]==1) r.result.action=Decision::pass;
++        else if (size==5 && v[0]==2) r.result={Decision::skip,le32(v.subspan(1))};
 +        else if (size==1 && v[0]==3) r.result.action=Decision::drop;
 +        else if (v[0]==6 && tunnel_unit(v.subspan(1))) r.result={Decision::tunnel,tunnel_unit(v.subspan(1))};
 +        else if (size==5 && v[0]==4 && le32(v.subspan(1))) r.result={Decision::divert,le32(v.subspan(1))};
 +        else return {};
 +      } else return {};
 +    }
-+    if (!ordered || !r.result.action || (r.by_real && !r.by_image) || !(all || r.protocol || r.length || r.scoped())) return {};
++    if (!ordered || !r.result.action || (r.by_real && !r.by_image) || !(all || r.all_interfaces || r.protocol || r.length || r.scoped())) return {};
 +    return r;
 +  }
 +  bool matches(const Endpoint& dst,uint16_t proto,const Client& caller={}) const {
 +    if (scoped() && !caller.pid) return false;
++    // For a non-delegated socket with an effective UUID or PID, XNU
++    // tests the platform condition only if independently requested.
++    if ((platform || (delegate_platform && !by_image && !by_pid)) && !caller.platform) return false;
++    if (by_pid && client.version && client.version!=caller.version) return false;
 +    if ((by_pid && client.pid!=caller.pid) || (by_uid && client.uid!=caller.uid) ||
 +        (by_image && client.image!=caller.image)) return false;
 +    if ((protocol && protocol!=proto) || (port && port!=dst.port)) return false;
@@ -2435,7 +2450,12 @@ index 0000000..7140e0f
 +  Decision lookup(Bytes sa,uint16_t proto) const {
 +    auto dst=Endpoint::parse(sa);
 +    if (!dst) return {Decision::drop,0};
-+    for (auto& r:active) if (r.matches(*dst,proto)) return r.result;
++    uint32_t next=0;
++    for (auto& r:active) if (r.order>=next && r.matches(*dst,proto)) {
++      if (r.result.action!=Decision::skip) return r.result;
++      if (!r.result.unit) break;
++      next=r.result.unit;
++    }
 +    return {Decision::unmatched,0};
 +  }
 +};
@@ -2902,12 +2922,12 @@ index 0000000..6072e29
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..215df22
+index 0000000..54b9d29
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1002 @@
+@@ -0,0 +1,1064 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
-+// Multiple independent utuns and one divert group per guest. A control's owner runs
++// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
 +// guest processes, never the provider control fd or a host network socket.
 +#include "runtime.h"
@@ -2953,7 +2973,8 @@ index 0000000..215df22
 +  Job pending[32]{};
 +};
 +// Slot is independent of the Darwin unit number. Interface indexes are
-+// stable until last close. The final worker slot belongs to Flow Divert.
++// stable until last close. The remaining slots belong to Flow Divert.
++constexpr unsigned max_groups=8, control_count=max_tunnels+max_groups;
 +struct Tunnel {
 +  Control ctl;
 +  Binding reservation;
@@ -2977,7 +2998,8 @@ index 0000000..215df22
 +  shm::Lock lock;
 +  std::atomic<bool> active{false};
 +  std::atomic<uint32_t> epoch{1};
-+  Control proxy;
++  Control proxies[max_groups];
++  uint32_t next_unit=1;
 +  Tunnel tunnels[max_tunnels];
 +  PolicyTable policies;
 +  Results results;
@@ -3021,7 +3043,7 @@ index 0000000..215df22
 +  WorkerFD():std::atomic<int>(-1){}
 +  using std::atomic<int>::operator=;
 +};
-+WorkerFD workers[max_tunnels+1];
++WorkerFD workers[control_count];
 +// lwIP NO_SYS shares timers and PCB lists between netifs in this process.
 +Lock stack_lock;
 +// Serialize receipt of fileports with fork, before fileport's local lock.
@@ -3047,7 +3069,7 @@ index 0000000..215df22
 +  }
 +}
 +Control& control(unsigned slot) {
-+  return slot==max_tunnels?state->proxy:state->tunnels[slot].ctl;
++  return slot>=max_tunnels?state->proxies[slot-max_tunnels]:state->tunnels[slot].ctl;
 +}
 +uint64_t owner_id(unsigned slot,uint32_t generation) {
 +  return (uint64_t(generation)<<8) | (slot+1);
@@ -3067,7 +3089,8 @@ index 0000000..215df22
 +};
 +void refresh_locked() {
 +  ++state->epoch;
-+  bool active=state->proxy.owner;
++  bool active=false;
++  for (auto& c:state->proxies) if (c.owner) active=true;
 +  for (auto& t:state->tunnels) if (t.ctl.owner || t.reservation.owner) active=true;
 +  for (auto& g:state->policies.groups) if (g.key.pid) active=true;
 +  state->active.store(active);
@@ -3085,6 +3108,24 @@ index 0000000..215df22
 +}
 +bool live(Control& c) {
 +  return c.owner>0 && (kill(c.owner,0)==0 || errno!=ESRCH);
++}
++// Keep existing groups alive until their last fileport closes. An
++// automatic reconnect must never inherit the old group's policy or jobs.
++unsigned group_slot(uint32_t unit) {
++  for (unsigned i=max_tunnels;i<control_count;++i)
++    if (control(i).unit==unit && live(control(i))) return i;
++  return control_count;
++}
++int choose_group(uint32_t& unit,unsigned& slot) {
++  if (unit && group_slot(unit)!=control_count) return EBUSY;
++  for (slot=max_tunnels;slot<control_count;++slot)
++    if (!live(control(slot)) && workers[slot]==-1) break;
++  if (slot==control_count) return ENOSPC;
++  if (!unit) do {
++    unit=state->next_unit++;
++    if (state->next_unit>65534) state->next_unit=1;
++  } while (group_slot(unit)!=control_count);
++  return 0;
 +}
 +uint64_t socket_id(int fd) {
 +  uint64_t cookie=0;
@@ -3305,17 +3346,15 @@ index 0000000..215df22
 +  unsigned slot=max_tunnels;
 +  if (!proxy) {
 +    if (int err=choose_tunnel(fd,unit,slot,false)) return err;
++  } else {
++    for (auto& t:state->tunnels) if (t.reservation.matches(getpid(),fd)) return EINVAL;
++    if (int err=choose_group(unit,slot)) return err;
 +  }
 +  auto& c=control(slot);
 +  if (live(c) || workers[slot]!=-1) {
 +    trace(Event::connect,"busy type=%u pid=%d owner=%d unit=%u usable=%d generation=%u",
 +                 type,getpid(),c.owner,c.unit,c.usable,c.generation);
 +    return EBUSY;
-+  }
-+  if (proxy) {
-+    for (auto& t:state->tunnels) if (t.reservation.matches(getpid(),fd)) return EINVAL;
-+    // Do not select stale policies for a previous automatic allocation.
-+    if (!unit) unit=(c.generation%65534u)+1;
 +  }
 +  // The previous owner may have exited between enqueue and dequeue.
 +  // Invalidate its pending and active sockets before publishing a new unit.
@@ -3416,10 +3455,10 @@ index 0000000..215df22
 +    control_address(out,utun,t.reservation.unit);
 +    return true;
 +  }
-+  for (unsigned slot=0;slot<=max_tunnels;++slot) {
++  for (unsigned slot=0;slot<control_count;++slot) {
 +    auto& c=control(slot);
 +    if (!c.owner || !c.identity.matches(socket_id(fd))) continue;
-+    control_address(out,slot==max_tunnels?divert:utun,c.unit);
++    control_address(out,slot>=max_tunnels?divert:utun,c.unit);
 +    return true;
 +  }
 +  return false;
@@ -3459,18 +3498,30 @@ index 0000000..215df22
 +  shm::Hold guard(state->lock);
 +  if (int e=state->policies.action(pid,fd,op,in,out,a[5])) {
 +    // Summarize NECP types only. Never log the condition value or identifier.
-+    unsigned condition=0,result=0,conditions=0;
++    unsigned condition=0,result=0,conditions=0,order=0;
++    uint64_t types=0;
 +    if (op==1) for (Bytes fields(in);fields.size()>=5;) {
 +      auto tag=fields[0];auto length=le32(fields.subspan(1));
 +      fields=fields.subspan(5);
 +      if (!length || length>fields.size()) break;
-+      if (tag==3) {condition=fields[0];++conditions;}
++      if (tag==2 && length==4) order=le32(fields);
++      if (tag==3) {
++        condition=fields[0];++conditions;
++        types|=uint64_t{1}<<std::min(condition,63u);
++      }
 +      if (tag==4) result=fields[0];
 +      fields=fields.subspan(length);
 +    }
-+    trace(Event::policy,"policy fd=%d action=%u bytes=%zu errno=%d host_pid=%d conditions=%u last_type=%u result_type=%u",
-+          fd,op,in.size(),e,pid,conditions,condition,result);
++    trace(Event::policy,"policy fd=%d action=%u bytes=%zu errno=%d order=%u conditions=%u last_type=%u result_type=%u types=%llx",
++          fd,op,in.size(),e,order,conditions,condition,result,static_cast<unsigned long long>(types));
 +    return fail(e);
++  }
++  if (op==1 && out.size()==4) {
++    auto& draft=state->policies.get(pid,fd)->draft;
++    const auto& added=draft.slots[draft.count-1].rule;
++    if (added.result.action==Decision::divert || added.result.action==Decision::skip)
++      trace(Event::policy,"staged fd=%d order=%u action=%u parameter=%u",fd,added.order,
++            unsigned(added.result.action),added.result.unit);
 +  }
 +  if (op==4) ++state->epoch;
 +  if (op==4) trace(Event::policy,"apply fd=%d rules=%u",fd,state->policies.get(pid,fd)->applied.count);
@@ -3537,6 +3588,15 @@ index 0000000..215df22
 +  if (!live(t.ctl) || t.ctl.generation!=expected.generation) return ENXIO;
 +  auto c=t.config;
 +  switch(cmd) {
++    case 0x80206919: { // SIOCDIFADDR: ifconfig deletes the old primary before replacing it.
++      if (data[1] && data[1]!=2) return EAFNOSUPPORT;
++      uint32_t requested=0;
++      memcpy(&requested,data+4,sizeof requested);
++      if (!c.addr || (requested && requested!=c.addr)) return EADDRNOTAVAIL;
++      c.addr=c.mask=c.peer=0;
++      for (auto& r:t.routes.entries) if (r.bytes==4) r={};
++      break;
++    }
 +    case 0x80206910: c.flags=(c.flags&~1u)|(data[0]&1);break;
 +    case 0x80206934:
 +      memcpy(&c.mtu,data,4);
@@ -3630,6 +3690,9 @@ index 0000000..215df22
 +  Client c{};
 +  c.pid=proc::self_pid();
 +  c.uid=proc::cred().euid;
++  c.version=1; // Same guest PID version as TASK_AUDIT_TOKEN in mig.cpp.
++  trap::ResponsibilityCodeInfo info{};
++  c.platform=trap::responsibility_code_info(c.pid,&info) && info.is_platform;
 +  proc::ExecImage image{};
 +  if (!proc::image_of(c.pid,nullptr,0,&image)) return {};
 +  memcpy(c.image.data(),image.uuid,sizeof image.uuid);
@@ -3656,7 +3719,10 @@ index 0000000..215df22
 +  }
 +  Available avail{};
 +  avail.unit=0;avail.owns_tunnel=owner;avail.own_group=own_group;
-+  if (state->proxy.usable && live(state->proxy)) avail.proxy_unit=state->proxy.unit;
++  if (rule.action==Decision::divert) {
++    unsigned slot=group_slot(rule.unit);
++    if (slot<control_count && control(slot).usable) avail.proxy_unit=rule.unit;
++  }
 +  static const Routes empty{};
 +  if (best) {
 +    const auto& cfg=best->config;
@@ -3666,9 +3732,17 @@ index 0000000..215df22
 +  }
 +  return select_path(state->policies,best?best->routes:empty,target,client,avail);
 +}
++static unsigned provider_slot(Target target,const Client& client,pid_t me) {
++  auto wire=wire_v4(target.sa);
++  auto rule=state->policies.match(wire[0]?Bytes(wire):target.sa,target.protocol,client);
++  if (rule.action!=Decision::divert) return control_count;
++  unsigned slot=group_slot(rule.unit);
++  return slot<control_count && control(slot).owner==me?slot:control_count;
++}
 +static Selection query_locked(Target target,const Client& client) {
 +  const auto me=getpid();
-+  return select_locked(target,client,me,state->proxy.owner==me?state->proxy.unit:0);
++  auto slot=provider_slot(target,client,me);
++  return select_locked(target,client,me,slot<control_count?control(slot).unit:0);
 +}
 +// The worker receives untrusted records. Recheck each against the
 +// original caller and the current route before sending or delivering it.
@@ -3679,13 +3753,19 @@ index 0000000..215df22
 +      sa[0]!=r->peer[0] || sa[1]!=r->peer[1] || (!sa[2] && !sa[3])) return 0;
 +  if (mapped_peer({sa,sa[0]})) return 0; // A multi-peer relay has one wire family.
 +  unsigned slot=unsigned(r->owner&255)-1;
-+  if (slot>max_tunnels || r->proxy!=(slot==max_tunnels)) return 0;
++  if (slot>=control_count || r->proxy!=(slot>=max_tunnels)) return 0;
 +  auto& c=control(slot);
 +  if (r->owner!=owner_id(slot,c.generation) || !c.usable || !live(c)) return 0;
-+  if (r->provider_owner && (r->provider_owner!=owner_id(max_tunnels,state->proxy.generation) ||
-+      !state->proxy.usable || !live(state->proxy))) return 0;
-+  auto selected=select_locked({{sa,sa[0]},17},r->caller,0,r->provider_owner?state->proxy.unit:0);
-+  return !selected.error && (r->proxy?selected.proxy():
++  uint32_t own=0;
++  if (r->provider_owner) {
++    unsigned provider=unsigned(r->provider_owner&255)-1;
++    if (provider<max_tunnels || provider>=control_count) return 0;
++    auto& pc=control(provider);
++    if (r->provider_owner!=owner_id(provider,pc.generation) || !pc.usable || !live(pc)) return 0;
++    own=pc.unit;
++  }
++  auto selected=select_locked({{sa,sa[0]},17},r->caller,0,own);
++  return !selected.error && (r->proxy?(selected.proxy() && selected.parameter==c.unit):
 +    selected.tunnel() && selected.parameter==tun_index+slot);
 +}
 +Selection query(Target target,const Client& client) {
@@ -3745,13 +3825,14 @@ index 0000000..215df22
 +    shm::Hold guard(state->lock);
 +    auto selection=query_locked(target,caller);
 +    epoch=state->epoch.load();mtu=selection.mtu;
-+    if (selection.error || selection.tunnel() || selection.proxy() || state->proxy.owner || state->tunnels[0].ctl.owner)
++    if (selection.error || selection.tunnel() || selection.proxy() || state->proxies[0].owner || state->tunnels[0].ctl.owner)
 +      trace(Event::select,"select af=%u proto=%u policy=%u parameter=%u mtu=%u errno=%d",
 +            unsigned(j.sa[1]),target.protocol,selection.policy,selection.parameter,selection.mtu,selection.error);
 +    if (selection.error) return selection.error;
 +    if (!selection.tunnel() && !selection.proxy()) return -1;
 +    proxy=selection.proxy();
 +    if (!proxy) {slot=selection.parameter-tun_index;if (slot>=max_tunnels) return ENETDOWN;}
++    else {slot=group_slot(selection.parameter);if (slot==control_count) return ENETDOWN;}
 +    generation=control(slot).generation;
 +  }
 +  auto wire=wire_v4(target.sa);
@@ -3835,7 +3916,7 @@ index 0000000..215df22
 +    if (epoch!=state->epoch.load()) {
 +      auto latest=query_locked(target,caller);
 +      if (latest.error) error=latest.error;
-+      else if (proxy?!latest.proxy():(!latest.tunnel() || latest.parameter!=tun_index+slot)) error=EAGAIN;
++      else if (proxy?(!latest.proxy() || latest.parameter!=c.unit):(!latest.tunnel() || latest.parameter!=tun_index+slot)) error=EAGAIN;
 +    }
 +    if (!error && c.generation==generation && c.usable && live(c)) {
 +      for (auto& job:c.pending) if (!job.key) {
@@ -3849,7 +3930,8 @@ index 0000000..215df22
 +          if (j.multi) {
 +            state->has_multi.store(true);
 +            record.caller=caller;
-+            if (state->proxy.owner==getpid()) record.provider_owner=owner_id(max_tunnels,state->proxy.generation);
++            auto provider=provider_slot(target,caller,getpid());
++            if (provider<control_count) record.provider_owner=owner_id(provider,control(provider).generation);
 +            record.proxy=proxy;
 +            record.multi_limit=proxy?(j.sa[0]==16?65507:65527):mtu-(j.sa[0]==16?28:48);
 +          }
@@ -4270,10 +4352,10 @@ index 0000000..10a929e
 +#endif
 diff --git a/kernel/usernet/table.h b/kernel/usernet/table.h
 new file mode 100644
-index 0000000..29948ea
+index 0000000..392bf8f
 --- /dev/null
 +++ b/kernel/usernet/table.h
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,134 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -4359,7 +4441,10 @@ index 0000000..29948ea
 +    if (!in.empty()) return ENOTSUP;
 +    if (op==4) {
 +      if (g->key.invalid) return ENOTSUP;
-+      g->applied=s;return 0;
++      g->applied=s;
++      auto *slots=g->applied.slots;
++      std::sort(slots,slots+s.count,[](const Slot& a,const Slot& b){return a.rule.order<b.rule.order;});
++      return 0;
 +    }
 +    if (op==5) {
 +      if (cap<9*s.count) return ENOBUFS;
@@ -4378,19 +4463,29 @@ index 0000000..29948ea
 +    if (!ep) return {Decision::drop,0};
 +    const Rule *best=nullptr;
 +    unsigned priority=12;
-+    for (auto& g:groups) if (g.key.pid)
++    for (auto& g:groups) if (g.key.pid) {
++      uint32_t next=0;
 +      for(unsigned i=0;i<g.applied.count;i++) {
 +        const auto& r=g.applied.slots[i].rule;
 +        // A provider cannot recursively divert its upstream socket to
 +        // itself. Continue matching lower ranked rules, including drops.
 +        if (own_group && r.result.action==Decision::divert && r.result.unit==own_group) continue;
 +        const auto rank=g.applied.priority;
-+        if (rank>priority || !r.matches(*ep,proto,caller)) continue;
++        if (rank>priority || r.order<next || !r.matches(*ep,proto,caller)) continue;
++        // A skip is local to this session. It cannot grant access or
++        // suppress a decision in another session at the same priority.
++        if (r.result.action==Decision::skip) {
++          if (!r.result.unit) break;
++          next=r.result.unit;
++          continue;
++        }
 +        if (!best || rank<priority || r.order<best->order ||
 +            (r.order==best->order && r.result.action==Decision::drop)) {
 +          best=&r;priority=rank;
 +        }
++        break;
 +      }
++    }
 +    return best?best->result:Decision{Decision::unmatched,0};
 +  }
 +};
@@ -6301,10 +6396,10 @@ index 0000000..2239ffa
 +}
 diff --git a/tests/host/usertable.cpp b/tests/host/usertable.cpp
 new file mode 100644
-index 0000000..26f082d
+index 0000000..5b4054d
 --- /dev/null
 +++ b/tests/host/usertable.cpp
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,114 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "table.h"
 +#include <cassert>
@@ -6315,6 +6410,48 @@ index 0000000..26f082d
 +  auto t=std::make_unique<PolicyTable>();
 +  Packet in={2,4,0,0,0,1,0,0,0,3,4,0,0,0,11,0,6,0,4,5,0,0,0,4,7,0,0,0};
 +  Packet sa={16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0},out,id;
++  // Reproduce the provider and captive-agent exclusions using synthetic identities.
++  {
++    Client provider{1330,501,{42},1,false};
++    Packet skip={2,4,0,0,0,215,5,0,0,4,5,0,0,0,2,0,0,0,0,3,18,0,0,0,1,0};
++    skip.insert(skip.end(),provider.image.begin(),provider.image.end());
++    Packet agent=skip;
++    skip.insert(skip.end(),{3,10,0,0,0,6,0,50,5,0,0,1,0,0,0,
++                            3,2,0,0,0,32,0,3,2,0,0,0,8,0});
++    agent[5]=21;agent[6]=39;
++    agent.insert(agent.end(),{3,18,0,0,0,2,0});
++    agent.insert(agent.end(),provider.image.begin(),provider.image.end());
++    agent.insert(agent.end(),{3,2,0,0,0,8,0,3,2,0,0,0,27,0,3,2,0,0,0,32,0});
++    assert(skip.size()==71 && agent.size()==86);
++    auto bad=agent;bad.back()=1;assert(!Rule::decode(bad));
++    bad=skip;bad.pop_back();assert(!Rule::decode(bad));
++    assert(!t->open(100,4) && !t->open(100,5));
++    Packet later=in;later[6]=50;
++    for (auto& rule:{later,agent,skip}) assert(!t->action(100,4,1,rule,out,4));
++    assert(!t->action(100,4,4,{},out,0));
++    assert(t->match(sa,6,provider).action==Decision::unmatched);
++    ++provider.version;
++    assert(t->match(sa,6,provider).unit==7);
++    provider.platform=true;
++    assert(t->match(sa,6,provider).action==Decision::unmatched);
++    provider.image[0]++;
++    assert(t->match(sa,6,provider).unit==7);
++    provider.image[0]--;
++    Packet deny={2,4,0,0,0,1,0,0,0,3,2,0,0,0,8,0,4,1,0,0,0,3};
++    assert(!t->action(100,5,1,deny,out,4) && !t->action(100,5,4,{},out,0));
++    assert(t->match(sa,6,provider).action==Decision::drop);
++    t->close(100,5);t->close(100,4);
++    skip[15]=0;skip[16]=50;provider.version=1;
++    Session staged;
++    assert(staged.add(later) && staged.add(skip) && staged.apply());
++    Packet all={2,4,0,0,0,1,0,0,0,3,2,0,0,0,8,0,4,5,0,0,0,2,2,0,0,0};
++    assert(!t->open(100,4));
++    deny[5]=2;
++    assert(!t->action(100,4,1,all,out,4) && !t->action(100,4,1,deny,out,4));
++    assert(!t->action(100,4,4,{},out,0) && t->match(sa,6).action==Decision::drop);
++    t->close(100,4);
++    puts("NECP: 71/86-byte provider and platform skips, PID version and session isolation OK");
++  }
 +  assert(!t->open(10,5) && !t->open(11,5));
 +  assert(t->action(12,5,1,in,out,4)==EBADF);
 +  assert(!t->action(10,5,8,{},out,0));
