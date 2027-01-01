@@ -2544,10 +2544,10 @@ index 0000000..c8d1c86
 +} // namespace usernet
 diff --git a/kernel/usernet/group.h b/kernel/usernet/group.h
 new file mode 100644
-index 0000000..a6c2b50
+index 0000000..ee5ebb9
 --- /dev/null
 +++ b/kernel/usernet/group.h
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,101 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -2559,10 +2559,16 @@ index 0000000..a6c2b50
 +// Never retain the provider key or accept caller-supplied identity.
 +struct Origin {
 +  uint32_t selector_unit=0;
++  FlowLogLevel log_level{};
 +  char host[256]{};
 +  char ident[256]{};
 +  uint8_t cdhash[20]{};
 +  int32_t audit[8]{};
++  void set_selector(const FlowSelector& selector) {
++    selector_unit=selector.unit;
++    log_level=selector.log_level;
++    memcpy(host,selector.host,sizeof host);
++  }
 +};
 +// Diagnostics identify the rejected field without retaining any TLV data.
 +struct GroupRecord {
@@ -2915,10 +2921,10 @@ index 0000000..3920170
 +}
 diff --git a/kernel/usernet/policy.h b/kernel/usernet/policy.h
 new file mode 100644
-index 0000000..e3b9b0e
+index 0000000..a8e8da9
 --- /dev/null
 +++ b/kernel/usernet/policy.h
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,341 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// NECP policy TLV layout and constants: XNU bsd/net/necp.h. Host order on
@@ -3015,11 +3021,24 @@ index 0000000..e3b9b0e
 +  if (b.empty() || b.size()>=N || std::find(b.begin(),b.end(),0)!=b.end()) return false;
 +  std::copy(b.begin(),b.end(),out);out[b.size()]=0;return true;
 +}
++// XNU bsd/netinet/flow_divert_proto.h: TLV 20 is per-flow log metadata.
++// Preserve its wire width, including a present zero. It grants no privileges.
++struct FlowLogLevel {
++  uint8_t size=0;
++  uint8_t data[4]{};
++  bool set(Bytes v) {
++    if (size || v.empty() || v.size()>sizeof data) return false;
++    size=uint8_t(v.size());
++    memcpy(data,v.data(),size);
++    return true;
++  }
++};
 +// A destination selector is additional metadata, never authentication.
 +// Accept only a single provider and the original destination. Identity,
 +// signed, migration and opaque token formats require separate verification.
 +struct FlowSelector {
 +  uint32_t unit=0,generation=0,slot=0,port=0;
++  FlowLogLevel log_level{};
 +  uint8_t target[28]{};
 +  char host[256]{};
 +  int parse(Bytes b,unsigned& field) {
@@ -3039,6 +3058,9 @@ index 0000000..e3b9b0e
 +          break;
 +        case 26:
 +          if (aggregate || n!=4 || !(aggregate=be32(v))) return EINVAL;
++          break;
++        case 20:
++          if (!log_level.set(v)) return EINVAL;
 +          break;
 +        case 21:
 +          if (host[0] || !name_field(host,v)) return EINVAL;
@@ -3246,10 +3268,10 @@ index 0000000..e3b9b0e
 +}
 diff --git a/kernel/usernet/relay.h b/kernel/usernet/relay.h
 new file mode 100644
-index 0000000..b62225c
+index 0000000..b4e2861
 --- /dev/null
 +++ b/kernel/usernet/relay.h
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,394 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "routes.h"
@@ -3538,6 +3560,9 @@ index 0000000..b62225c
 +      auto request=p->flow.start(sa,udp,check!=nullptr);
 +      if (origin->selector_unit) {
 +        number(request,10,provider_unit);
++        const auto& level=origin->log_level;
++        if (level.size>sizeof level.data) return EINVAL;
++        if (level.size) attr(request,20,{level.data,level.size});
 +        size_t len=strnlen(origin->host,sizeof origin->host);
 +        if (len==sizeof origin->host) return EINVAL;
 +        if (len) attr(request,21,{reinterpret_cast<const uint8_t*>(origin->host),len});
@@ -3832,10 +3857,10 @@ index 0000000..e3f5045
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..a079297
+index 0000000..1aa3a1a
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1434 @@
+@@ -0,0 +1,1435 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -4729,8 +4754,8 @@ index 0000000..a079297
 +    if (slot==control_count || !control(slot).usable) error=ENETDOWN;
 +    else {value.slot=slot;value.generation=control(slot).generation;}
 +  }
-+  trace(Event::option,"token bytes=%u field=%u unit=%u gen=%u errno=%d",
-+        unsigned(bytes.size()),field,value.unit,value.generation,error);
++  trace(Event::option,"token bytes=%u field=%u unit=%u gen=%u errno=%d log_bytes=%u",
++        unsigned(bytes.size()),field,value.unit,value.generation,error,unsigned(value.log_level.size));
 +  return error;
 +}
 +void refused_option(int level,int opt,bool get) {
@@ -5095,9 +5120,10 @@ index 0000000..a079297
 +    generation=control(slot).generation;
 +    if (selector.unit) {
 +      int e=selector.match(target.sa,selection.parameter,slot,generation);
++      trace(Event::option,"token match unit=%u selected=%u gen=%u errno=%d",
++            selector.unit,selection.parameter,generation,e);
 +      if (e) return e;
-+      j.origin.selector_unit=selector.unit;
-+      memcpy(j.origin.host,selector.host,sizeof j.origin.host);
++      j.origin.set_selector(selector);
 +    }
 +  }
 +  auto wire=wire_v4(target.sa);
@@ -7235,10 +7261,10 @@ index 0000000..852cec0
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..cc29684
+index 0000000..1e70d95
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,224 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
 +#include "completion.h"
@@ -7279,6 +7305,47 @@ index 0000000..cc29684
 +    attr(b,23,Packet{187,1,0,0});
 +    FlowSelector s;unsigned field=0;
 +    assert(!s.parse(b,field) && s.unit==3 && !strcmp(s.host,"a.b"));
++    // XNU FLOW_DIVERT_TLV_LOG_LEVEL: advisory metadata on a new socket.
++    for (unsigned width=1;width<=4;++width) {
++      Packet log;attr(log,20,Packet(width,0));
++      auto fresh=b;fresh.insert(fresh.begin()+9,log.begin(),log.end());
++      assert(!s.parse(fresh,field) && !field);
++      assert(s.log_level.size==width && !s.log_level.data[0]);
++      assert(!s.parse(b,field) && !s.log_level.size);
++      auto duplicate=fresh;duplicate.insert(duplicate.end(),log.begin(),log.end());
++      assert(s.parse(duplicate,field)==EINVAL && field==20);
++      for (unsigned tag:{16,17,18,19,24,25,32,255}) {
++        auto denied=fresh;number(denied,tag,1);
++        assert(s.parse(denied,field)==EACCES && field==tag);
++      }
++      for (size_t i=1;i<log.size();++i) {
++        auto bad=b;bad.insert(bad.end(),log.begin(),log.begin()+i);
++        assert(s.parse(bad,field)==EINVAL && field==20);
++      }
++    }
++    for (unsigned width:{0,5,255}) {
++      Packet bad=b;attr(bad,20,Packet(width,1));
++      assert(s.parse(bad,field)==EINVAL && field==20);
++    }
++    // Synthetic fresh connections after idle close, with and without a
++    // trailing hostname NUL. Do not depend on a previous socket's state.
++    for (unsigned i=0;i<256;++i) {
++      Packet fresh;number(fresh,10,2);
++      attr(fresh,20,Packet{uint8_t(i%8),0,0,0});
++      number(fresh,26,0x80000002u);
++      Packet name(27,'a');if (i%2) name.push_back(0);
++      attr(fresh,21,name);DivertFlow::target_fields(fresh,dst);
++      assert(fresh.size()==89+i%2);
++      assert(!s.parse(fresh,field) && !field && s.log_level.size==4);
++      assert(!s.generation && !s.slot && s.log_level.data[0]==i%8);
++      s.generation=i+1;s.slot=8;
++      assert(!s.match(dst,2,8,i+1) && s.match(dst,2,8,i+2)==ENETDOWN);
++    }
++    puts("token log level: fresh sockets, widths, duplicates, truncation and identity rejection OK");
++    Packet alone;attr(alone,20,Packet{5});
++    assert(s.parse(alone,field)==EINVAL);
++    attr(b,20,Packet{5,0,0,0});
++    assert(!s.parse(b,field));
 +    s.slot=9;s.generation=2;
 +    assert(!s.match(dst,3,9,2));
 +    assert(s.match(dst,4,9,2)==EACCES);
@@ -7424,10 +7491,10 @@ index 0000000..cc29684
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..2e2c7df
+index 0000000..7d5ecf6
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,289 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include <cassert>
@@ -7657,16 +7724,23 @@ index 0000000..2e2c7df
 +    auto client=origin;
 +    client.selector_unit=6;
 +    assert(relay.open(local[1],dst,true,false,&client)==EACCES);
-+    client.selector_unit=5;
-+    strcpy(client.host,"a.b");
++    Packet token;number(token,10,5);
++    Packet level{5,0,0,0};
++    if (mode==0) level={0};
++    if (mode>=0) attr(token,20,level);
++    attr(token,21,Packet{'a','.','b'});
++    FlowSelector parsed;unsigned field=0;
++    assert(!parsed.parse(token,field));
++    parsed.slot=8;parsed.generation=2;
++    assert(!parsed.match(dst,5,8,2));
++    client.set_selector(parsed);
 +    assert(!relay.open(local[1],dst,true,false,&client));
 +    uint8_t buf[256];
 +    auto msg=[&](){auto n=recv(control[1],buf,sizeof buf,MSG_DONTWAIT);assert(n>=8);return Bytes(buf,n);};
 +    auto request=msg();
 +    assert(request[0]==1 && request.size()>79);
-+    auto selector=request.subspan(request.size()-62-strlen(origin.ident)-5-17,17);
-+    Packet expected;number(expected,10,5);attr(expected,21,Packet{'a','.','b'});
-+    assert(std::equal(selector.begin(),selector.end(),expected.begin(),expected.end()));
++    auto selector=request.subspan(request.size()-62-strlen(origin.ident)-5-token.size(),token.size());
++    assert(std::equal(selector.begin(),selector.end(),token.begin(),token.end()));
 +    assert(request[request.size()-37]==32 && request[request.size()-12]==42);
 +    assert(request[request.size()-62]==24 && request[request.size()-57]==11);
 +    auto id=be32(request.subspan(4));
