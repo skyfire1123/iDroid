@@ -714,7 +714,7 @@ index 259b591..3da0ae6 100644
    return Sys::ok(static_cast<uint64_t>(fd));
  }
 diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
-index b4da9a3..4a47284 100644
+index b4da9a3..fabdba4 100644
 --- a/kernel/bsd_net.cpp
 +++ b/kernel/bsd_net.cpp
 @@ -1,6 +1,12 @@
@@ -948,7 +948,7 @@ index b4da9a3..4a47284 100644
 +  if ((scope || selector.unit) && lo_routed(dst)) return Sys::fail(d::err(ENETUNREACH));
 +  if (!lo_routed(dst)) {
 +    int redirected=usernet::redirect(fd,dst.storage,false,is_multipath_fd(fd),socket_delegate(fd),scope,selector);
-+    if ((scope || selector.unit) && redirected<0) return Sys::fail(d::err(ENETUNREACH));
++    if ((scope || selector.unit) && redirected<0 && (scope || redirected!=usernet::transparent_continue)) return Sys::fail(d::err(ENETUNREACH));
 +    if (redirected>=0) {
 +      if (redirected==EINPROGRESS) {
 +        set_tcp_unconnected(fd,false);
@@ -2062,10 +2062,10 @@ index 0000000..08e4946
 +#define LWIP_TIMEVAL_PRIVATE 0
 diff --git a/kernel/usernet/completion.h b/kernel/usernet/completion.h
 new file mode 100644
-index 0000000..1a447fd
+index 0000000..eccd3fe
 --- /dev/null
 +++ b/kernel/usernet/completion.h
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,167 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -2109,6 +2109,7 @@ index 0000000..1a447fd
 +  unsigned reserved=0;
 +  void (*notify)(uint64_t,int)=nullptr;
 +  void (*bound)(uint64_t,const uint8_t*)=nullptr;
++  void (*declined)(uint64_t)=nullptr;
 +  bool finish(int fd,int status) {
 +    if (!cookie || !notify) return false;
 +    // Commit the result before letting poll/kqueue report completion.
@@ -2133,7 +2134,10 @@ index 0000000..1a447fd
 +    int status=EINPROGRESS;
 +    bool consumed=false,retired=false,udp=false;
 +    unsigned multi_limit=0;
-+    bool proxy=false;
++    bool proxy=false,provider_declined=false;
++    bool explicit_decline(uint64_t expected) const {
++      return expected && owner==expected && provider_declined && !consumed && status==ECONNREFUSED;
++    }
 +    uint64_t provider_owner=0;
 +    Client caller{};
 +    uint8_t peer[28]{},local[28]{};
@@ -2297,10 +2301,10 @@ index 0000000..3fb8fba
 +}
 diff --git a/kernel/usernet/divert.h b/kernel/usernet/divert.h
 new file mode 100644
-index 0000000..c8d1c86
+index 0000000..22bb603
 --- /dev/null
 +++ b/kernel/usernet/divert.h
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,243 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Darwin wire constants and field layouts: XNU bsd/netinet/flow_divert_proto.h,
@@ -2345,16 +2349,18 @@ index 0000000..c8d1c86
 +    const uint8_t port[]={dst[3],dst[2],0,0};
 +    attr(p,23,port);
 +  }
-+  Packet start(Bytes dst,bool udp=false,bool multi=false) {
++  Packet start(Bytes dst,bool udp=false,bool multi=false,Bytes source={},Bytes destination={}) {
 +    if (multi && !udp) return {};
 +    if (!id_ || state_ != State::idle || (dst.size()!=16 && dst.size()!=28) ||
 +        dst[0]!=dst.size() || dst[1]!=(dst.size()==16 ? 2 : 30)) return {};
 +    Packet p=header(1,id_);
 +    const uint8_t type[]={uint8_t(udp?3:1),0,0,0}; // native arm64 int
 +    if (udp) target_.assign(dst.begin(),dst.end());
++    p.insert(p.end(),source.begin(),source.end());
 +    attr(p,30,type);
 +    multi_=multi;
-+    target_fields(p,dst);
++    if (destination.empty()) target_fields(p,dst);
++    else p.insert(p.end(),destination.begin(),destination.end());
 +    state_=State::opening;
 +    return p;
 +  }
@@ -2544,10 +2550,10 @@ index 0000000..c8d1c86
 +} // namespace usernet
 diff --git a/kernel/usernet/group.h b/kernel/usernet/group.h
 new file mode 100644
-index 0000000..d3a3f01
+index 0000000..9d53674
 --- /dev/null
 +++ b/kernel/usernet/group.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,137 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -2558,6 +2564,7 @@ index 0000000..d3a3f01
 +// XNU flow_divert_proto.h. Only policy-selected flows are supported.
 +// Never retain the provider key or accept caller-supplied identity.
 +struct Origin {
++  std::array<uint8_t,7> order{};
 +  uint32_t selector_unit=0;
 +  FlowLogLevel log_level{};
 +  FlowFlags flags{};
@@ -2567,7 +2574,36 @@ index 0000000..d3a3f01
 +  char ident[256]{};
 +  uint8_t cdhash[20]{};
 +  int32_t audit[8]{};
++  // Rebuild only validated fields in their original order. Always derive
++  // the endpoint from the matched socket, including for partial selectors.
++  int destination(Packet& out,Bytes sa,uint32_t unit) const {
++    if (!selector_unit) {DivertFlow::target_fields(out,sa);return 0;}
++    if (selector_unit!=unit || (aggregate && divert_unit(aggregate)!=unit)) return EACCES;
++    if (host_size>sizeof host || log_level.size>sizeof log_level.data) return EINVAL;
++    const uint8_t port[]={sa[3],sa[2],0,0};
++    uint32_t seen=0;
++    for (auto tag:order) {
++      if (!tag) break;
++      if (tag>=32 || (seen&(1u<<tag))) return EINVAL;
++      seen|=1u<<tag;
++      switch (tag) {
++        case 10:number(out,10,unit);break;
++        case 20:attr(out,20,{log_level.data,log_level.size});break;
++        case 21:attr(out,21,{reinterpret_cast<const uint8_t*>(host),host_size});break;
++        case 22:attr(out,22,sa);break;
++        case 23:attr(out,23,port);break;
++        case 26:number(out,26,aggregate);break;
++        case 29:attr(out,29,flags.data);break;
++        default:return EACCES;
++      }
++    }
++    if (!(seen&(1u<<10))) return EINVAL;
++    if (!(seen&(1u<<22))) attr(out,22,sa);
++    if (!(seen&(1u<<23))) attr(out,23,port);
++    return 0;
++  }
 +  void set_selector(const FlowSelector& selector) {
++    order=selector.order;
 +    selector_unit=selector.unit;
 +    log_level=selector.log_level;
 +    flags=selector.flags;
@@ -2819,10 +2855,10 @@ index 0000000..bc8d6e5
 +#define IPV6_FRAG_COPYHEADER 1
 diff --git a/kernel/usernet/path_query.h b/kernel/usernet/path_query.h
 new file mode 100644
-index 0000000..3920170
+index 0000000..f7bdb3b
 --- /dev/null
 +++ b/kernel/usernet/path_query.h
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,110 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Client parameters and results use XNU bsd/net/necp.h, native arm64 TLVs.
@@ -2866,6 +2902,7 @@ index 0000000..3920170
 +struct Selection {
 +  uint32_t policy=1,parameter=0,mtu=0;
 +  int error=0;
++  bool transparent=false;
 +  bool proxy() const {return policy==4;}
 +  bool tunnel() const {return policy==6;}
 +};
@@ -2877,12 +2914,19 @@ index 0000000..3920170
 +  if (!generation || current!=generation) return ENETDOWN;
 +  return path.tunnel() && path.parameter==index?0:ENETUNREACH;
 +}
++// A decline can continue only on an unrestricted ordinary route. Another
++// proxy or a tunnel must never be silently replaced by a host connection.
++inline bool can_continue(Selection current,Selection remaining,uint32_t unit) {
++  return unit && current.proxy() && current.transparent && !current.error &&
++         current.parameter==unit && remaining.policy==1 && !remaining.error;
++}
 +struct Available {
 +  uint32_t proxy_unit=0,mtu=0;
 +  bool v4=false,v6=false;
 +  uint32_t unit=1;
 +  uint32_t own_group=0;
 +  bool owns_tunnel=false;
++  uint32_t declined=0;
 +};
 +inline Selection select_path(const PolicyTable& policies,const Routes& routes,
 +                             const Target& target,const Client& client,Available avail) {
@@ -2893,7 +2937,7 @@ index 0000000..3920170
 +    auto result=select_path(policies,routes,{v4,target.protocol},client,avail);
 +    // A restriction on the original IPv6 form must not be lost when
 +    // looking up the IPv4 wire destination. Fail closed on conflicts.
-+    auto original=policies.match(target.sa,target.protocol,client,avail.own_group);
++    auto original=policies.match(target.sa,target.protocol,client,avail.own_group,avail.declined);
 +    if (original.action==Decision::drop ||
 +        (original.action==Decision::divert && (!result.proxy() || result.parameter!=original.unit)) ||
 +        (original.action==Decision::tunnel && (!result.tunnel() || avail.unit!=original.unit)))
@@ -2906,14 +2950,14 @@ index 0000000..3920170
 +        std::all_of(ip.begin(),ip.end(),[](uint8_t x){return !x;})) return {};
 +  } else if (ip[0]==255 || (ip[0]==254 && (ip[1]&192)==128) ||
 +             (ip[15]<=1 && std::all_of(ip.begin(),ip.end()-1,[](uint8_t x){return !x;}))) return {};
-+  auto choice=policies.match(target.sa,target.protocol,client,avail.own_group);
++  auto choice=policies.match(target.sa,target.protocol,client,avail.own_group,avail.declined);
 +  if (choice.action==Decision::drop) return {3,0,0,EACCES};
 +  if (choice.action==Decision::divert) {
 +    // A tunnel's outer transport must not feed the proxy that can
 +    // itself select this tunnel. Report a loop instead of a direct retry.
 +    int err=avail.owns_tunnel ? ELOOP : choice.unit!=avail.proxy_unit ? ENETDOWN :
 +        target.protocol && target.protocol!=6 && target.protocol!=17 ? EPROTONOSUPPORT : 0;
-+    return {4,choice.unit,0,err};
++    return {4,choice.unit,0,err,choice.transparent};
 +  }
 +  if (avail.owns_tunnel) {
 +    if (choice.action==Decision::tunnel) return {6,0,0,ELOOP};
@@ -2927,10 +2971,10 @@ index 0000000..3920170
 +}
 diff --git a/kernel/usernet/policy.h b/kernel/usernet/policy.h
 new file mode 100644
-index 0000000..9140ed4
+index 0000000..43a963e
 --- /dev/null
 +++ b/kernel/usernet/policy.h
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,394 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// NECP policy TLV layout and constants: XNU bsd/net/necp.h. Host order on
@@ -2963,6 +3007,9 @@ index 0000000..9140ed4
 +struct Decision {
 +  enum Action { unmatched, pass, drop, divert, tunnel, skip } action;
 +  uint32_t unit;
++  // Only the system policy may mark a divert as transparent. Never
++  // infer this from a socket option, application identity or destination.
++  bool transparent=false;
 +};
 +// Darwin dual-stack sockets can carry an IPv4 peer in an IPv6 sockaddr.
 +// Keep the public socket family separate from the address used on the wire.
@@ -3079,6 +3126,7 @@ index 0000000..9140ed4
 +// Accept only a single provider and the original destination. Identity,
 +// signed, migration and opaque token formats require separate verification.
 +struct FlowSelector {
++  std::array<uint8_t,7> order{};
 +  uint32_t unit=0,generation=0,slot=0,port=0;
 +  FlowLogLevel log_level{};
 +  FlowFlags flags{};
@@ -3089,6 +3137,7 @@ index 0000000..9140ed4
 +  int parse(Bytes b,unsigned& field) {
 +    *this={};
 +    field=0;
++    size_t count=0;
 +    while (!b.empty()) {
 +      field=b[0];
 +      if (b.size()<5) return EINVAL;
@@ -3124,6 +3173,8 @@ index 0000000..9140ed4
 +          break;
 +        default:return EACCES;
 +      }
++      if (count==order.size()) return EINVAL;
++      order[count++]=uint8_t(field);
 +    }
 +    field=0;
 +    if (!unit) {field=10;return EINVAL;}
@@ -3228,7 +3279,10 @@ index 0000000..9140ed4
 +        else if (size==5 && v[0]==2) r.result={Decision::skip,le32(v.subspan(1))};
 +        else if (size==1 && v[0]==3) r.result.action=Decision::drop;
 +        else if (v[0]==6 && tunnel_unit(v.subspan(1))) r.result={Decision::tunnel,tunnel_unit(v.subspan(1))};
-+        else if (size==5 && v[0]==4 && divert_unit(le32(v.subspan(1)))) r.result={Decision::divert,divert_unit(le32(v.subspan(1)))};
++        else if (size==5 && v[0]==4 && divert_unit(le32(v.subspan(1)))) {
++          auto raw=le32(v.subspan(1));
++          r.result={Decision::divert,divert_unit(raw),bool(raw&0x80000000u)};
++        }
 +        else return {};
 +      } else return {};
 +    }
@@ -3317,10 +3371,10 @@ index 0000000..9140ed4
 +}
 diff --git a/kernel/usernet/relay.h b/kernel/usernet/relay.h
 new file mode 100644
-index 0000000..050ec97
+index 0000000..0072209
 --- /dev/null
 +++ b/kernel/usernet/relay.h
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,420 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "routes.h"
@@ -3344,6 +3398,7 @@ index 0000000..050ec97
 +    uint64_t active_cookie=0;
 +    void (*retire)(uint64_t)=nullptr;
 +    int fd;
++    int32_t client_pid=0;
 +    bool ready=false,read_eof=false,write_eof=false;
 +    DivertFlow flow;
 +    user_stream *tcp=nullptr;
@@ -3384,10 +3439,29 @@ index 0000000..050ec97
 +  void (*trace)(void*,const GroupRecord&,bool)=nullptr;
 +  void *trace_context=nullptr;
 +  uint32_t next=0,provider_unit=0;
-+  using FlowEvent=void(*)(void*,const char*,uint32_t,unsigned,unsigned);
++  using FlowEvent=void(*)(void*,const char*,uint32_t,unsigned,unsigned,int32_t);
 +  FlowEvent on_flow=nullptr;
-+  void event(const char *stage,uint32_t id,unsigned op,unsigned error) {
-+    if (on_flow) on_flow(trace_context,stage,id,op,error);
++  void event(const char *stage,uint32_t id,unsigned op,unsigned error,int32_t pid=0) {
++    if (!on_flow) return;
++    auto i=pipes.find(id);
++    on_flow(trace_context,stage,id,op,error,i==pipes.end()?pid:i->second->client_pid);
++  }
++  static int connect_status(uint32_t darwin) {
++    switch (darwin) {
++      case 1:return EPERM;
++      case 13:return EACCES;
++      case 22:return EINVAL;
++      case 49:return EADDRNOTAVAIL;
++      case 50:return ENETDOWN;
++      case 51:return ENETUNREACH;
++      case 53:return ECONNABORTED;
++      case 54:return ECONNRESET;
++      case 55:return ENOBUFS;
++      case 60:return ETIMEDOUT;
++      case 65:return EHOSTUNREACH;
++      case 100:return EPROTO;
++      default:return ECONNREFUSED;
++    }
 +  }
 +  static int output(void *arg,const uint8_t *p,size_t n) {
 +    int fd=static_cast<Relay*>(arg)->tunnel;
@@ -3605,31 +3679,21 @@ index 0000000..050ec97
 +    if (proxy) {
 +      if (!origin || !group.allows(*origin)) return EACCES;
 +      p->policy=check;
-+      if (origin->selector_unit && origin->selector_unit!=provider_unit) return EACCES;
-+      auto request=p->flow.start(sa,udp,check!=nullptr);
-+      if (origin->selector_unit) {
-+        number(request,10,provider_unit);
-+        const auto& level=origin->log_level;
-+        if (level.size>sizeof level.data) return EINVAL;
-+        if (level.size) attr(request,20,{level.data,level.size});
-+        if (origin->flags.present) attr(request,29,origin->flags.data);
-+        if (origin->aggregate) {
-+          if (divert_unit(origin->aggregate)!=provider_unit) return EACCES;
-+          number(request,26,origin->aggregate);
-+        }
-+        // start() already emitted one canonical address/port pair from
-+        // the matched socket. Never forward a second destination or identity.
-+        if (origin->host_size>sizeof origin->host) return EINVAL;
-+        if (origin->host_size)
-+          attr(request,21,{reinterpret_cast<const uint8_t*>(origin->host),origin->host_size});
-+      }
-+      attr(request,25,{reinterpret_cast<const uint8_t*>(origin->ident),strlen(origin->ident)});
-+      attr(request,24,origin->cdhash);
-+      attr(request,32,{reinterpret_cast<const uint8_t*>(origin->audit),sizeof origin->audit});
++      Packet source,destination;
++      if (int e=origin->destination(destination,sa,provider_unit)) return e;
++      p->client_pid=origin->audit[5];
++      attr(source,25,{reinterpret_cast<const uint8_t*>(origin->ident),strlen(origin->ident)});
++      attr(source,24,origin->cdhash);
++      attr(source,32,{reinterpret_cast<const uint8_t*>(origin->audit),sizeof origin->audit});
++      // Darwin so_traffic_class is uint16_t. NetLab uses best effort.
++      const uint8_t best_effort[2]{};
++      attr(source,14,best_effort);
++      auto request=p->flow.start(sa,udp,check!=nullptr,source,destination);
++      if (request.empty()) return EINVAL;
 +      if (!forward(request)) {
-+        int err=errno;event("send_failed",next,1,err);return err;
++        int err=errno;event("send_failed",next,1,err,p->client_pid);return err;
 +      }
-+      event(backlog.empty()?"sent":"queued",next,1,0);
++      event(backlog.empty()?"sent":"queued",next,1,0,p->client_pid);
 +    } else if (udp) {
 +      p->udp=dgram_open(fd,dst->address.data(),unsigned(dst->address.size()),dst->port,mtu_,binding);
 +      if (!p->udp) return errno;
@@ -3697,10 +3761,19 @@ index 0000000..050ec97
 +        auto i=pipes.find(be32(packet.subspan(4)));
 +        if (i==pipes.end() || i->second->tcp || i->second->udp) continue;
 +        auto& flow=i->second->flow;
++        bool opening=flow.state()==DivertFlow::State::opening;
 +        bool accepted=flow.input(packet,provider_unit);
 +        if (packet[0]==2 || !accepted || (packet[0]==4 && !i->second->ready))
 +          event(accepted?"received":"malformed",i->first,packet[0],accepted?flow.error():EPROTO);
-+        if (!accepted) {
++        // Complete a failed open before reading the following CLOSE.
++        // Late datagrams for a retired id must not replace the first error.
++        if (accepted && opening && flow.state()==DivertFlow::State::closed) {
++          auto& done=i->second->completion;
++          if (packet[0]==2 && flow.error()==61 && done.cookie && done.declined)
++            done.declined(done.cookie);
++          i->second->report(connect_status(flow.error()));
++          pipes.erase(i);
++        } else if (!accepted) {
 +          i->second->report(EPROTO);
 +          pipes.erase(i);
 +        }
@@ -3913,10 +3986,10 @@ index 0000000..e3f5045
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..b7258c1
+index 0000000..974e9f7
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1440 @@
+@@ -0,0 +1,1474 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -4194,6 +4267,11 @@ index 0000000..b7258c1
 +  shm::Hold guard(state->lock);
 +  state->results.bind_local(cookie,sa);
 +}
++void provider_declined(uint64_t cookie) {
++  shm::Hold guard(state->lock);
++  auto *r=state->results.find(cookie);
++  if (r && !r->retired && r->status==EINPROGRESS) r->provider_declined=true;
++}
 +void complete(uint64_t cookie,int status) {
 +  shm::Hold guard(state->lock);
 +  state->results.complete(cookie,status,millis());
@@ -4253,10 +4331,10 @@ index 0000000..b7258c1
 +  unsigned failures=0;
 +  int applied_hint=0;
 +  auto *t=w->proxy?nullptr:&state->tunnels[w->slot];
-+  if (w->proxy) r->observe_flow([](void *arg,const char *stage,uint32_t id,unsigned op,unsigned error) {
++  if (w->proxy) r->observe_flow([](void *arg,const char *stage,uint32_t id,unsigned op,unsigned error,int32_t pid) {
 +    auto *ctx=static_cast<Worker*>(arg);
-+    trace(Event::relay,"flow stage=%s unit=%u gen=%u id=%u op=%u error=%u",
-+          stage,ctx->unit,ctx->generation,id,op,error);
++    trace(Event::relay,"flow stage=%s unit=%u gen=%u id=%u op=%u client=%d error=%u",
++          stage,ctx->unit,ctx->generation,id,op,pid,error);
 +  });
 +  bool ready=w->proxy && r->attach_provider(w->peer,w->unit);
 +  for (;;) {
@@ -4348,7 +4426,7 @@ index 0000000..b7258c1
 +        if (exiting) break;
 +        continue;
 +      }
-+      Completion done{job.cookie,job.deadline,job.reserved,complete,record_local};
++      Completion done{job.cookie,job.deadline,job.reserved,complete,record_local,provider_declined};
 +      int e;
 +      {Hold stack(stack_lock);
 +       e=!usable?ENETDOWN:
@@ -5014,12 +5092,12 @@ index 0000000..b7258c1
 +  return c;
 +}
 +uint32_t path_epoch() {return state ? state->epoch.load() : 0;}
-+static Selection select_locked(Target target,const Client& client,pid_t me,uint32_t own_group) {
++static Selection select_locked(Target target,const Client& client,pid_t me,uint32_t own_group,uint32_t declined=0) {
 +  auto wire=wire_v4(target.sa);
 +  Bytes sa=wire[0]?Bytes(wire):target.sa;
 +  auto ep=Endpoint::parse(sa);
 +  if (!ep) return {};
-+  auto rule=state->policies.match(sa,target.protocol,client,own_group);
++  auto rule=state->policies.match(sa,target.protocol,client,own_group,declined);
 +  Tunnel *best=nullptr;
 +  int prefix=-1;
 +  bool owner=false;
@@ -5033,7 +5111,7 @@ index 0000000..b7258c1
 +    }
 +  }
 +  Available avail{};
-+  avail.unit=0;avail.owns_tunnel=owner;avail.own_group=own_group;
++  avail.unit=0;avail.owns_tunnel=owner;avail.own_group=own_group;avail.declined=declined;
 +  if (rule.action==Decision::divert) {
 +    unsigned slot=group_slot(rule.unit);
 +    if (slot<control_count && control(slot).usable) avail.proxy_unit=rule.unit;
@@ -5145,7 +5223,7 @@ index 0000000..b7258c1
 +    caller.local[0]=v6?28:16;caller.local[1]=v6?30:2;
 +  }
 +  if (!caller.pid) return ESRCH;
-+  bool proxy=false;
++  bool proxy=false,transparent=false;
 +  uint32_t generation,epoch,mtu;
 +  unsigned slot=max_tunnels;
 +  const Target target{{j.sa,j.sa[0]},type==SOCK_STREAM?6u:17u};
@@ -5176,13 +5254,14 @@ index 0000000..b7258c1
 +    if (selector.unit && !selection.proxy()) return EACCES;
 +    if (!selection.tunnel() && !selection.proxy()) return -1;
 +    proxy=selection.proxy();
++    transparent=proxy && selection.transparent && !scoped;
 +    if (!proxy) {slot=selection.parameter-tun_index;if (slot>=max_tunnels) return ENETDOWN;}
 +    else {slot=group_slot(selection.parameter);if (slot==control_count) return ENETDOWN;}
 +    generation=control(slot).generation;
 +    if (selector.unit) {
 +      int e=selector.match(target.sa,selection.parameter,slot,generation);
-+      trace(Event::option,"token match unit=%u selected=%u gen=%u errno=%d",
-+            selector.unit,selection.parameter,generation,e);
++      trace(Event::option,"token match unit=%u selected=%u gen=%u policy=%u transparent=%d delegated=%d self_provider=%d errno=%d",
++            selector.unit,selection.parameter,generation,selection.policy,transparent,caller.delegate.active(),control(slot).owner==getpid(),e);
 +      if (e) return e;
 +      j.origin.set_selector(selector);
 +    }
@@ -5322,6 +5401,34 @@ index 0000000..b7258c1
 +    if (r<=0) error=r==0?ETIMEDOUT:errno;
 +    else if (recv(pair[0],&error,sizeof error,MSG_DONTWAIT)!=sizeof error) error=ENETDOWN;
 +  }
++  // The original socket still belongs to the caller here. For a nonblocking
++  // transparent open, give the local provider a bounded decision window.
++  // After publication a late refusal stays an error; never replay payload.
++  if (transparent && ((!async && error==ECONNREFUSED) || (async && !error))) {
++    if (async) {
++      threads::BlockingGuard bg;
++      pollfd wait{pair[0],POLLOUT,0};
++      (void)poll(&wait,1,100);
++    }
++    shm::Hold guard(state->lock);
++    auto *record=state->results.find(j.cookie);
++    if (record && record->explicit_decline(owner_id(slot,generation))) {
++      auto& c=control(slot);
++      struct stat current{};
++      bool valid=epoch==state->epoch.load() && c.generation==generation && c.usable && live(c) &&
++                 !fstat(fd,&current) && current.st_dev==before.st_dev && current.st_ino==before.st_ino;
++      if (valid) {
++        auto original=query_locked(target,caller);
++        auto remaining=select_locked(target,caller,getpid(),0,c.unit);
++        if (can_continue(original,remaining,c.unit)) {
++          record->consumed=true;
++          error=transparent_continue;
++        }
++      }
++      trace(Event::relay,"transparent unit=%u gen=%u client=%d unchanged=%d resume=%d",
++            c.unit,generation,int(caller.pid),valid,error==transparent_continue);
++    }
++  }
 +  if (!error) {
 +    // Include duplicate descriptors held by edge-triggered kqueue watches.
 +    // Each replacement rechecks the original inode under its fd-slot lock.
@@ -5359,10 +5466,10 @@ index 0000000..b7258c1
 +}
 diff --git a/kernel/usernet/runtime.h b/kernel/usernet/runtime.h
 new file mode 100644
-index 0000000..bdce800
+index 0000000..5c02f4a
 --- /dev/null
 +++ b/kernel/usernet/runtime.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <cstddef>
@@ -5430,6 +5537,8 @@ index 0000000..bdce800
 +int configure(const Interface& expected,uint32_t cmd,const uint8_t *data,size_t n);
 +int route(Packet& packet);
 +void dump_routes(Packet& out,int af,int op,int filter);
++// Distinguish an explicitly declined transparent flow from no selection.
++inline constexpr int transparent_continue=-2;
 +int redirect(int fd,const sockaddr_storage& dst,bool datagram_send=false,bool multipath=false,Delegate delegate={},const Interface* scope=nullptr,const FlowSelector& selector={});
 +bool name(int fd,char (&out)[16]);
 +}
@@ -5737,10 +5846,10 @@ index 0000000..10a929e
 +#endif
 diff --git a/kernel/usernet/table.h b/kernel/usernet/table.h
 new file mode 100644
-index 0000000..b62180c
+index 0000000..f64355a
 --- /dev/null
 +++ b/kernel/usernet/table.h
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,173 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -5878,7 +5987,7 @@ index 0000000..b62180c
 +    if (op==6) {s.count=0;g->key.invalid=g->key.rejected=false;g->key.tx={};return 0;}
 +    return ENOTSUP;
 +  }
-+  Decision match(Bytes sa,unsigned proto,const Client& caller={},uint32_t own_group=0) const {
++  Decision match(Bytes sa,unsigned proto,const Client& caller={},uint32_t own_group=0,uint32_t declined=0) const {
 +    auto ep=Endpoint::parse(sa);
 +    if (!ep) return {Decision::drop,0};
 +    const Rule *best=nullptr;
@@ -5890,6 +5999,10 @@ index 0000000..b62180c
 +        // A provider cannot recursively divert its upstream socket to
 +        // itself. Continue matching lower ranked rules, including drops.
 +        if (own_group && r.result.action==Decision::divert && r.result.unit==own_group) continue;
++        // A transparent provider declined this individual flow. A mandatory
++        // rule, including one targeting the very same unit, still applies.
++        if (declined && r.result.action==Decision::divert && r.result.transparent &&
++            r.result.unit==declined) continue;
 +        const auto rank=g.applied.priority;
 +        if (rank>priority || r.order<next || !r.matches(*ep,proto,caller)) continue;
 +        // A skip is local to this session. It cannot grant access or
@@ -6454,10 +6567,10 @@ index 0000000..07a2cd3
 +}
 diff --git a/tests/host/userasync.h b/tests/host/userasync.h
 new file mode 100644
-index 0000000..d819532
+index 0000000..d464798
 --- /dev/null
 +++ b/tests/host/userasync.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,101 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <fcntl.h>
@@ -6471,6 +6584,7 @@ index 0000000..d819532
 +    int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
 +    assert(!fcntl(pair[0],F_SETFL,O_NONBLOCK));
 +    Completion done{mode,mode==3?millis():millis()+8000,0,finished,bind_test};
++    done.declined=[](uint64_t id){test_results.find(id)->provider_declined=true;};
 +    assert(!reserve_write(pair[0],done.reserved));
 +    int alias=dup(pair[0]);assert(alias>=0);
 +    pollfd p{alias,POLLOUT,0};
@@ -6478,6 +6592,7 @@ index 0000000..d819532
 +    assert(!test_results.add(done,dst.data(),millis()));
 +    assert(test_results.add(done,dst.data(),millis())==EALREADY);
 +    auto& rec=*test_results.find(mode);
++    rec.owner=44;
 +    struct stat st{};assert(!fstat(alias,&st));rec.track(st);assert(!rec.matches(st));
 +    assert(!relay.open(pair[1],dst,true,false,&origin,done,retired));
 +    uint8_t buf[1024];
@@ -6493,6 +6608,10 @@ index 0000000..d819532
 +      auto res=header(2,id);number(res,5,mode==1?0:61);number(res,9,100);
 +      if (mode==1) attr(res,11,Packet{16,2,0x12,0x34,192,0,2,2,0,0,0,0,0,0,0,0});
 +      assert(write(ctl,res.data(),res.size())==ssize_t(res.size()));
++      if (mode==2) {
++        auto close=header(4,id);number(close,5,0);number(close,7,2);
++        assert(write(ctl,close.data(),close.size())==ssize_t(close.size()));
++      }
 +    }
 +    relay.pump();
 +    assert(poll(&p,1,100)==1);
@@ -6529,8 +6648,10 @@ index 0000000..d819532
 +      assert(read(alias,buf,sizeof buf)==3 && !memcmp(buf,"end",3));
 +      assert(read(alias,buf,sizeof buf)==0);
 +    } else {
++      assert(rec.explicit_decline(44)==(mode==2));
++      assert(!rec.explicit_decline(43));
 +      assert(test_results.consume(rec)==(mode==2?ECONNREFUSED:ETIMEDOUT));
-+      assert(!test_results.consume(rec));
++      assert(!test_results.consume(rec) && !rec.explicit_decline(44));
 +    }
 +    assert(!relay.count() && !rec.matches(st));
 +    close(alias);close(pair[0]);
@@ -6927,7 +7048,7 @@ index 0000000..1c7a35a
 +}
 diff --git a/tests/host/userpath.h b/tests/host/userpath.h
 new file mode 100644
-index 0000000..81cf977
+index 0000000..1a10e2a
 --- /dev/null
 +++ b/tests/host/userpath.h
 @@ -0,0 +1,162 @@
@@ -7005,7 +7126,7 @@ index 0000000..81cf977
 +  assert(!r.open(app[1],transport,d.proxy(),false,&src));
 +  auto connect=next(1);
 +  auto id=be32(Bytes(connect).subspan(4));
-+  auto dst=Bytes(connect).subspan(22,sa.size());
++  auto dst=Bytes(connect).subspan(22+5+strlen(src.ident)+62+7,sa.size());
 +  assert(std::equal(dst.begin(),dst.end(),sa.begin()));
 +  avail.own_group=7;
 +  auto upstream_path=select_path(*t,routes,{dst,6},{99,0},avail);
@@ -7216,10 +7337,10 @@ index 0000000..087692c
 +}
 diff --git a/tests/host/userproxyudp.h b/tests/host/userproxyudp.h
 new file mode 100644
-index 0000000..852cec0
+index 0000000..0343cd6
 --- /dev/null
 +++ b/tests/host/userproxyudp.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,101 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +static void test_proxy_udp(Relay& relay,int ctl,const Origin& origin) {
@@ -7247,8 +7368,9 @@ index 0000000..852cec0
 +    };
 +    auto post=[&](Packet p){assert(write(ctl,p.data(),p.size())==ssize_t(p.size()));};
 +    auto request=next();
-+    assert(request.size()>22 && request[0]==1 && request[8]==30 && request[13]==3);
-+    auto port=request.subspan(22+dst.size());
++    auto type=8+5+strlen(origin.ident)+62+7;
++    assert(request.size()>type+14+dst.size() && request[0]==1 && request[type]==30 && request[type+5]==3);
++    auto port=request.subspan(type+14+dst.size());
 +    assert(port[0]==23 && le32(port.subspan(5))==53);
 +    auto id=be32(request.subspan(4));
 +    auto res=header(2,id);number(res,5,mode==2?61:0);number(res,9,2);
@@ -7322,10 +7444,10 @@ index 0000000..852cec0
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..9898c96
+index 0000000..3a9df81
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,306 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
 +#include "completion.h"
@@ -7490,6 +7612,40 @@ index 0000000..9898c96
 +  Packet v4{16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0},v6(28);
 +  v6[0]=28;v6[1]=30;v6[2]=1;v6[3]=187;v6[8]=253;v6[23]=1;
 +  {
++    auto t=std::make_unique<PolicyTable>();
++    Packet raw={2,4,0,0,0,1,0,0,0,3,2,0,0,0,8,0,4,5,0,0,0,4,64,0,0,128};
++    auto rule=Rule::decode(raw);
++    assert(rule && rule->result.transparent && rule->result.unit==7);
++    raw.back()=0;raw[raw.size()-4]=7;
++    auto mandatory=Rule::decode(raw);
++    assert(mandatory && !mandatory->result.transparent && mandatory->result.unit==7);
++    auto& g=t->groups[0];g.key.pid=1;g.applied.count=1;
++    g.applied.slots[0].rule=*rule;
++    for (unsigned proto:{6,17}) for (const auto& addr:{v4,v6}) {
++      Target dst{addr,proto};
++      auto next=avail;next.declined=7;
++      auto first=select_path(*t,routes,dst,caller,avail);
++      auto rest=select_path(*t,routes,dst,caller,next);
++      assert(can_continue(first,rest,7) && !can_continue(first,rest,6));
++      assert(!can_continue(first,first,7));
++      auto offline=first;offline.error=ENETDOWN;
++      assert(!can_continue(offline,rest,7));
++      g.applied.slots[0].rule=*mandatory;
++      auto required=select_path(*t,routes,dst,caller,next);
++      assert(required.proxy() && !can_continue(required,rest,7));
++      g.applied.slots[0].rule=*rule;
++      g.applied.count=2;
++      auto& lower=g.applied.slots[1].rule;lower=*mandatory;lower.order=2;
++      for (Decision d:{Decision{Decision::drop,0},Decision{Decision::tunnel,1},
++                       Decision{Decision::divert,7},Decision{Decision::divert,8,true}}) {
++        lower.result=d;
++        assert(!can_continue(first,select_path(*t,routes,dst,caller,next),7));
++      }
++      g.applied.count=1;
++    }
++    puts("transparent decline: TCP/UDP IPv4/6, mandatory same-unit, drop, tunnel, unavailable and second proxy OK");
++  }
++  {
 +    Client scoped=caller;
 +    auto raw=params(v4,6);
 +    raw.insert(raw.end(),{250,4,0,0,0,3,0,0,0,9,3,0,0,0,'l','o','0',
@@ -7600,10 +7756,10 @@ index 0000000..9898c96
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..39f0f18
+index 0000000..5db74f6
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,310 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include <cassert>
@@ -7706,7 +7862,7 @@ index 0000000..39f0f18
 +  close(expired[0]);
 +  drain(n);relay.pump();
 +  for(int i:{0,2}) {
-+    assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)>30 && buf[0]==1 && buf[29]==i+1);
++    assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)>30 && buf[0]==1 && buf[29+5+strlen(origin.ident)+62+7]==i+1);
 +    auto res=header(2,be32(Bytes(buf+4,4)));
 +    number(res,5,0);number(res,9,1024);
 +    assert(write(c[1],res.data(),res.size())==ssize_t(res.size()));
@@ -7817,7 +7973,8 @@ index 0000000..39f0f18
 +  test_proxy_udp(relay,control[1],origin);
 +  struct Counts {unsigned sent=0,received=0,malformed=0,cancelled=0;} counts;
 +  relay.observe(&counts,nullptr);
-+  relay.observe_flow([](void *arg,const char *stage,uint32_t id,unsigned op,unsigned error){
++  relay.observe_flow([](void *arg,const char *stage,uint32_t id,unsigned op,unsigned error,int32_t pid){
++    assert(pid==42);
 +    auto& stats=*static_cast<Counts*>(arg);
 +    assert(id);
 +    if (!strcmp(stage,"sent")) {assert(op==1 && !error);++stats.sent;}
@@ -7844,6 +8001,10 @@ index 0000000..39f0f18
 +    attr(token,21,name);
 +    Packet input=token;
 +    DivertFlow::target_fields(input,dst);
++    if (mode==1) {
++      input.clear();attr(input,21,name);DivertFlow::target_fields(input,dst);
++      number(input,10,5);attr(input,20,level);attr(input,29,Packet{1,0,0,0});
++    }
 +    FlowSelector parsed;unsigned field=0;
 +    assert(!parsed.parse(input,field));
 +    parsed.slot=8;parsed.generation=2;
@@ -7855,11 +8016,14 @@ index 0000000..39f0f18
 +    auto request=msg();
 +    assert(request[0]==1 && request.size()>79);
 +    // Only one address and port pair, even when supplied by the caller.
-+    assert(request.size()==8+9+21+9+token.size()+5+strlen(origin.ident)+62);
-+    auto selector=request.subspan(request.size()-62-strlen(origin.ident)-5-token.size(),token.size());
-+    assert(std::equal(selector.begin(),selector.end(),token.begin(),token.end()));
-+    assert(request[request.size()-37]==32 && request[request.size()-12]==42);
-+    assert(request[request.size()-62]==24 && request[request.size()-57]==11);
++    auto hash=8+5+strlen(origin.ident);
++    assert(request.size()==hash+62+7+9+input.size());
++    assert(request[8]==25 && request[hash]==24 && request[hash+5]==11);
++    assert(request[hash+25]==32 && request[hash+50]==42);
++    assert(request[hash+62]==14 && be32(request.subspan(hash+63))==2);
++    assert(request[hash+69]==30 && request[hash+74]==1);
++    auto selector=request.subspan(hash+78);
++    assert(std::equal(selector.begin(),selector.end(),input.begin(),input.end()));
 +    auto id=be32(request.subspan(4));
 +    auto post=[&](Packet p){assert(write(control[1],p.data(),p.size())==ssize_t(p.size()));relay.pump();};
 +    if (mode==-1) {close(local[0]);relay.pump();assert(!relay.count());continue;}
@@ -7867,7 +8031,12 @@ index 0000000..39f0f18
 +    number(res,10,5);
 +    number(res,5,mode==1?61:0);number(res,9,3);
 +    if(mode==2)res.pop_back();
-+    post(res);
++    auto late=header(4,id);number(late,5,0);number(late,7,2);
++    if (mode==1) {
++      assert(write(control[1],res.data(),res.size())==ssize_t(res.size()));
++      post(late);
++      post(late);
++    } else post(res);
 +    int err=-1;
 +    assert(recv(local[0],&err,4,MSG_DONTWAIT)==4);
 +    if(mode==1 || mode==2){
