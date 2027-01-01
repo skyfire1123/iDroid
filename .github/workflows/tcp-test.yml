@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: TCP owner test APK
+on:
+  push:
+    branches: [fix/darwin-tcp-owner]
+    paths: [.github/workflows/tcp-test.yml, 'kernel/**']
+permissions:
+  contents: read
+jobs:
+  test-apk:
+    if: github.repository == 'skyfire1123/iDroid'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      NDK_VERSION: 30.0.16248370
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile arm64 kernel
+        run: |
+          set -eu
+          export ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [ ! -d "$ANDROID_NDK" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          fi
+          command -v ninja || (sudo apt-get update -q && sudo apt-get install -y ninja-build)
+          scripts/build.sh
+          mkdir -p lib/arm64-v8a
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug -o lib/arm64-v8a/libikernel.so build/android/ikernel
+      - name: Verify upstream beta for 6f3c0a6f and replace only ikernel
+        run: |
+          set -eu
+          curl -fLSs --retry 3 https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk -o base.apk
+          echo '9d732e8ec4f9604e1bbdb4db5901083fb2008da73ed7c871b28f6686547cab9f  base.apk' | sha256sum -c -
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$bt/apksigner" verify base.apk
+          cp base.apk unsigned.apk
+          zip -dq unsigned.apk META-INF/CERT.SF META-INF/CERT.RSA META-INF/MANIFEST.MF lib/arm64-v8a/libikernel.so
+          zip -q unsigned.apk lib/arm64-v8a/libikernel.so
+          "$bt/zipalign" -f -P 16 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore "$RUNNER_TEMP/test.p12" -alias test -keyalg RSA -keysize 3072 -validity 365 -storepass changeit -dname "CN=Unofficial TCP compatibility test"
+          mkdir -p out
+          apk=out/iDroid-tcp-test.apk
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/test.p12" --ks-pass pass:changeit --v4-signing-enabled false --out "$apk" aligned.apk
+          "$bt/apksigner" verify --verbose --print-certs "$apk"
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          unzip -p "$apk" lib/arm64-v8a/libikernel.so | cmp - lib/arm64-v8a/libikernel.so
+          python3 - <<'PY'
+          import zipfile
+          def payload(path):
+              with zipfile.ZipFile(path) as z:
+                  assert len(z.namelist()) == len(set(z.namelist()))
+                  return {n:z.read(n) for n in z.namelist() if n not in {
+                    "META-INF/CERT.SF","META-INF/CERT.RSA","META-INF/MANIFEST.MF",
+                    "META-INF/TEST.SF","META-INF/TEST.RSA","lib/arm64-v8a/libikernel.so"}}
+          assert payload('base.apk') == payload('out/iDroid-tcp-test.apk')
+          PY
+          (cd out && sha256sum *.apk | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDroid-tcp-test
+          path: out/
+          retention-days: 7
