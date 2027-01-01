@@ -355,7 +355,7 @@ index eca51b7..9c297c6 100644
        // anything else is ENOTDIR (the resolver drops the slash).
        size_t len = strlen(name);
 diff --git a/kernel/bsd_if.cpp b/kernel/bsd_if.cpp
-index b44c15c..35052f2 100644
+index b44c15c..db8cca9 100644
 --- a/kernel/bsd_if.cpp
 +++ b/kernel/bsd_if.cpp
 @@ -3,6 +3,9 @@
@@ -528,13 +528,17 @@ index b44c15c..35052f2 100644
    int32_t len = count * 32;
    if (conf.buf) {
      len = std::min(len, conf.size / 32 * 32);
-@@ -595,6 +653,46 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+@@ -595,6 +653,50 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
    // A single ifreq (or the same name prefix in the larger requests).
    char name[17] = {};
    if (!copy_in(name, arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
 +  auto nd_info = [&](uint32_t link) {
 +    struct NdInfo {
-+
++      uint32_t link_mtu, max_mtu, base_reachable, reachable, retrans, flags;
++      int32_t recalc;
++      uint8_t hop_limit, received_ra, collisions, pad;
++    };
++    static_assert(sizeof(NdInfo) == 32);
 +    const NdInfo info{link, link, 30000, 30000, 1000, 1, 0, 64, 0, 0, 0};
 +    *out = copy_out(arg+16,&info,sizeof info) ? Sys::ok() : Sys::fail(d::EFAULT_);
 +    return true;
@@ -575,7 +579,7 @@ index b44c15c..35052f2 100644
    bool lo = !strcmp(name, "lo0");
    if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
    auto answer = [&](const auto& v) {
-@@ -612,14 +710,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+@@ -612,14 +714,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
        return answer(sa);
      }
      case 0xc030694cu: {  // SIOCGIFINFO_IN6, in6_ondireq (bsd/netinet6/nd6.h)
