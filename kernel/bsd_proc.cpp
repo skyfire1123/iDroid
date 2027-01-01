@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "proc_stat_parse.h"
 #include "trap.h"
 #include "tcp_endpoints.h"
+#include "tcp_pcblist.h"
 #include "proc.h"
 #include "vm.h"
 #include "wifi.h"
@@ -256,6 +258,69 @@ uint32_t visible_fd_count(int32_t target, int32_t caller) {
 }
 
 }  // namespace
+
+// Snapshot connected TCP sockets only. Resolve a live, visible guest fd before
+// trusting a cached endpoint. Never expose host PIDs or stale cache entries.
+Sys read_tcp_pcblist(uint64_t dst, uint64_t lenp, uint64_t newp) {
+  if (newp) return Sys::fail(d::EPERM_);
+  uint64_t capacity = 0;
+  if (!lenp || (dst && !copy_in(&capacity, lenp, sizeof capacity))) return Sys::fail(d::EFAULT_);
+
+  struct Owner {
+    int32_t pid;
+    uint32_t uid;
+    tcp_endpoints::Tuple tuple;
+  };
+  std::map<std::pair<uint64_t, uint64_t>, Owner> owners;
+  int32_t pids[proc::kMaxProcs];
+  int count = proc::guest_pids(pids);
+  int32_t caller = proc::self_pid();
+  for (int i = 0; i < count; ++i) {
+    int32_t pid = pids[i];
+    int hp = proc::host_pid_of(pid);
+    proc::Cred cred{};
+    if (hp <= 0 || !can_inspect(pid, caller) || !proc::cred_of_pid(pid, &cred)) continue;
+    char dirpath[64];
+    path::format_proc_pid(dirpath, sizeof dirpath, hp, "/fd");
+    DIR* dir = opendir(dirpath);
+    if (!dir) continue;
+    while (dirent* entry = readdir(dir)) {
+      int fd;
+      if (!parse_fd_name(entry->d_name, &fd) ||
+          is_hidden_fd(pid, caller, fd, pid == caller ? dirfd(dir) : -1)) continue;
+      struct stat st{};
+      if (fstatat(dirfd(dir), entry->d_name, &st, 0) || !S_ISSOCK(st.st_mode)) continue;
+      tcp_endpoints::Tuple tuple{};
+      if (!tcp_endpoints::lookup(st, tuple) || !tuple.local_port || !tuple.remote_port) continue;
+      if (proc::host_pid_of(pid) != hp || !can_inspect(pid, caller)) break;
+      auto [it, fresh] = owners.try_emplace(std::make_pair(st.st_dev, st.st_ino),
+                                            Owner{pid, cred.euid, tuple});
+      // dup() is common. With multiple holders we cannot infer the last user.
+      if (!fresh && it->second.pid != pid) it->second.pid = 0;
+    }
+    closedir(dir);
+  }
+  using tcp_pcblist::Generation;
+  using tcp_pcblist::Record;
+  Generation gen{};
+  gen.count = static_cast<uint32_t>(owners.size());
+  uint64_t size = 2 * sizeof gen + owners.size() * sizeof(Record);
+  // Allow for connections opened between the size query and the fetch.
+  if (!dst) size += (1 + owners.size() / 8) * sizeof(Record);
+  if (!idroid::trap::copy_out(lenp, &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (!dst) return Sys::ok();
+  if (capacity < size) return Sys::fail(d::ENOMEM_);
+  if (!idroid::trap::copy_out(dst, &gen, sizeof gen)) return Sys::fail(d::EFAULT_);
+  dst += sizeof gen;
+  uint64_t handle = 0;
+  for (const auto& item : owners) {
+    const auto& owner = item.second;
+    Record rec(owner.tuple, owner.tuple.family == AF_INET6, owner.pid, owner.uid, ++handle);
+    if (!idroid::trap::copy_out(dst, &rec, sizeof rec)) return Sys::fail(d::EFAULT_);
+    dst += sizeof rec;
+  }
+  return idroid::trap::copy_out(dst, &gen, sizeof gen) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
 
 // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize): the
 // same queries, answered only if the pid still names the process the caller means

@@ -39,6 +39,7 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
+Sys read_tcp_pcblist(uint64_t dst, uint64_t lenp, uint64_t newp);
 Sys resolve4(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
@@ -429,6 +430,11 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kTcpListOid = 0x1ff6;  // Private name2oid translation, below kDynBase.
+constexpr char kTcpListName[] = "net.inet.tcp.pcblist_n";
+bool tcp_list_name(const char* name, size_t n) {
+  return n == sizeof(kTcpListName) - 1 && !memcmp(name, kTcpListName, n) && identity::mac();
+}
 constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
@@ -933,6 +939,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     if (grades_cputype() && nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl)) {
       return reply_oid(&kGradeCpuType, sizeof kGradeCpuType);
     }
+    if (tcp_list_name(nm, nl)) return reply_oid(&kTcpListOid, sizeof kTcpListOid);
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
       return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }
@@ -1001,6 +1008,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] == kLocationDemandOid) return location_demand(a);
+  if (n == 1 && name[0] == kTcpListOid && identity::mac())
+    return read_tcp_pcblist(a[2], a[3], a[4]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -1046,6 +1055,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (nlen > kMaxName) return Sys::fail(d::ENAMETOOLONG_);
   char nm[kMaxName + 1] = {};
   if (nlen && (!a[0] || !copy_in(nm, a[0], nlen))) return Sys::fail(d::EFAULT_);
+  if (tcp_list_name(nm, nlen)) return read_tcp_pcblist(a[2], a[3], a[4]);
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
