@@ -695,7 +695,7 @@ index 259b591..3da0ae6 100644
    return Sys::ok(static_cast<uint64_t>(fd));
  }
 diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
-index b4da9a3..acdff40 100644
+index b4da9a3..2839e40 100644
 --- a/kernel/bsd_net.cpp
 +++ b/kernel/bsd_net.cpp
 @@ -1,6 +1,11 @@
@@ -1079,7 +1079,7 @@ index b4da9a3..acdff40 100644
      state.route = route;
      state.dns_hash = dns_hash;
      state.generation = generation;
-@@ -5407,9 +5608,34 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5407,9 +5608,35 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    };
    auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
    // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
@@ -1090,8 +1090,9 @@ index b4da9a3..acdff40 100644
 +  uint32_t policy = 1, parameter = 0, mtu = 0;
 +#ifdef IDROID_USERNET
 +  if (!to.loopback && !to.listener && c.caller.pid) {
-+    auto target = usernet::Target::decode({c.params, c.nparams});
-+    auto selection = usernet::query(target, c.caller);
++    auto caller=c.caller;
++    auto target = usernet::Target::decode({c.params, c.nparams},&caller);
++    auto selection = usernet::query(target, caller);
 +    policy = selection.policy;
 +    parameter = selection.parameter;
 +    if (selection.error) {
@@ -1117,7 +1118,7 @@ index b4da9a3..acdff40 100644
    if (to.loopback) {          // whatever Android's network does
      put32(5, 1);                        // INTERFACE_INDEX: lo0
      const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
-@@ -5429,7 +5655,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5429,7 +5656,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    }
    return n;
  }
@@ -1127,7 +1128,7 @@ index b4da9a3..acdff40 100644
  
  // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
  // unique id. 0: none. A value shorter than the id is not one, as in XNU.
-@@ -5493,6 +5720,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
+@@ -5493,6 +5721,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
    start_route_watch();  // subscribe before sampling
    refresh_route();
    shm::Hold hold(state.lock);
@@ -1137,7 +1138,7 @@ index b4da9a3..acdff40 100644
    state.client[state.nclients] = client;
    ++state.nclients;
    for (const auto& f : flows)
-@@ -5568,6 +5798,15 @@ Sys necp_action(const uint64_t* a) {
+@@ -5568,6 +5799,15 @@ Sys necp_action(const uint64_t* a) {
        uint32_t ftype = cp ? 3u : state.route.functional_type();
        iface = {"en0", kInterfaceIndex, state.generation, ftype, 0, flags, 1500};
      }
@@ -1153,7 +1154,7 @@ index b4da9a3..acdff40 100644
      else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
      else return Sys::fail(d::ENOENT_);
      if (!copy_out(buf_addr, &iface, sizeof iface) ||
-@@ -5604,6 +5843,9 @@ Sys necp_action(const uint64_t* a) {
+@@ -5604,6 +5844,9 @@ Sys necp_action(const uint64_t* a) {
      case 1: {  // ADD
        if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
        NecpClient c{};
@@ -1163,7 +1164,7 @@ index b4da9a3..acdff40 100644
        if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
        c.id[9] &= ~1;
        c.nparams = static_cast<uint16_t>(size);
-@@ -6003,8 +6245,9 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
+@@ -6003,8 +6246,9 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
    return -1;
  }
  
@@ -1175,7 +1176,7 @@ index b4da9a3..acdff40 100644
    sockaddr_un local{}, peer{};
    socklen_t len = sizeof local, n = sizeof peer;
    return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-@@ -6014,6 +6257,10 @@ bool net_route_fd(int fd) {
+@@ -6014,6 +6258,10 @@ bool net_route_fd(int fd) {
           !memcmp(&local, &peer, len);
  }
  
@@ -1186,7 +1187,7 @@ index b4da9a3..acdff40 100644
  // write and writev are sends too. Keep the whole vector in one datagram and
  // leave the descriptor's blocking mode alone for reads and other holders.
  Sys net_dgram_write(int fd, iovec* iov, int count) {
-@@ -6080,6 +6327,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
+@@ -6080,6 +6328,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
  }
  
  bool net_is_internal_fd(int fd) {
@@ -1196,7 +1197,7 @@ index b4da9a3..acdff40 100644
    if (fd < 0) return false;
    {
      std::lock_guard<std::mutex> lock(g_necp_lock);
-@@ -6106,13 +6356,18 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
+@@ -6106,13 +6357,18 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
  
  void net_fd_received(int fd) {
    set_inert_ctl(fd, false);
@@ -1216,7 +1217,7 @@ index b4da9a3..acdff40 100644
    bluetooth::audio::closed(fd);
    set_inert_ctl(fd, false);
    clear_local_dgram(fd);
-@@ -6140,6 +6395,24 @@ void necp_duplicated(int from, int to, bool clofork, bool fileport) {
+@@ -6140,6 +6396,24 @@ void necp_duplicated(int from, int to, bool clofork, bool fileport) {
    clear_local_dgram(to);
    set_tcp_unconnected(to, is_tcp_unconnected_bit(from));
    meta_duplicate(from, to);
@@ -1241,7 +1242,7 @@ index b4da9a3..acdff40 100644
    if (!g_has_necp || from == to) return;
    std::lock_guard<std::mutex> lock(g_necp_lock);
    if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
-@@ -6506,13 +6779,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6506,13 +6780,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        Address addr;
        int e = addr.read(a[1], a[2], n == B_bind);
        uint8_t fam = 0;
@@ -1282,7 +1283,7 @@ index b4da9a3..acdff40 100644
          *out = Sys::ok();  // PF_SYSTEM control socket
        } else if (e) *out = Sys::fail(e);
        else {
-@@ -6525,6 +6822,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6525,6 +6823,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -1314,7 +1315,7 @@ index b4da9a3..acdff40 100644
        bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
        uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
        if (!recv || dst) {
-@@ -6536,6 +6858,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6536,6 +6859,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        }
        Address addr;
        ssize_t r;
@@ -1334,7 +1335,7 @@ index b4da9a3..acdff40 100644
        if (recv) {
          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
            if (!is_icmp_v4_fd(fd)) {
-@@ -6620,6 +6955,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6620,6 +6956,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          }
          if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
        }
@@ -1345,7 +1346,7 @@ index b4da9a3..acdff40 100644
        if (r >= 0 && dst && !addr.write_guest(dst, len)) {
          *out = Sys::fail(d::EFAULT_);
          return true;
-@@ -6628,23 +6967,43 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6628,23 +6968,43 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_sendto: case B_sendto_nocancel: {
@@ -1396,7 +1397,7 @@ index b4da9a3..acdff40 100644
        if (!e && is_icmp_v4_fd(fd)) {
          if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
          std::vector<uint8_t> flat(a[2]);
-@@ -6654,7 +7013,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6654,7 +7014,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
            sr = icmp_send_packet(fd, flat.data(), flat.size(), sflags,
@@ -1405,7 +1406,7 @@ index b4da9a3..acdff40 100644
          }
          *out = host(sr);
          return true;
-@@ -6667,14 +7026,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6667,14 +7027,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          uint8_t hdr8[8];
          if (copy_in(hdr8, a[1], sizeof hdr8)) {
            icmp6_note_send(fd, hdr8, sizeof hdr8,
@@ -1422,7 +1423,7 @@ index b4da9a3..acdff40 100644
          iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
          ssize_t mdns_r = -1;
          int mdns_e = 0;
-@@ -6706,8 +7065,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6706,8 +7066,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                             SYS_sendmsg, fd, reinterpret_cast<long>(&msg), send_mode.host_flags))
                       : sendmsg(fd, &msg, send_mode.host_flags);
          }
@@ -1433,7 +1434,7 @@ index b4da9a3..acdff40 100644
          return pthread_cancel::use_cancel_syscall()
                     ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
                           SYS_sendto, fd, static_cast<long>(a[1]), static_cast<long>(a[2]),
-@@ -6720,11 +7079,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6720,11 +7080,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(send_mode.may_block);
            r = send();
@@ -1447,7 +1448,7 @@ index b4da9a3..acdff40 100644
        return true;
      }
      case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
-@@ -6784,6 +7143,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6784,6 +7144,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
      case B_getsockopt: case B_setsockopt:
        *out = socket_option(fd, a, n == B_getsockopt);
        return true;
@@ -2433,10 +2434,10 @@ index 0000000..bc8d6e5
 +#define IPV6_FRAG_COPYHEADER 1
 diff --git a/kernel/usernet/path_query.h b/kernel/usernet/path_query.h
 new file mode 100644
-index 0000000..d8efab7
+index 0000000..c3726a4
 --- /dev/null
 +++ b/kernel/usernet/path_query.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,94 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Client parameters and results use XNU bsd/net/necp.h, native arm64 TLVs.
@@ -2448,7 +2449,7 @@ index 0000000..d8efab7
 +struct Target {
 +  Bytes sa{};
 +  unsigned protocol=0;
-+  static Target decode(Bytes params) {
++  static Target decode(Bytes params,Client *context=nullptr) {
 +    Target target;
 +    while (!params.empty()) {
 +      if (params.size()<5) return {};
@@ -2458,6 +2459,12 @@ index 0000000..d8efab7
 +      if (len>params.size()) return {};
 +      auto value=params.first(len);
 +      params=params.subspan(len);
++      if (context && tag==250 && len==4) context->flags=le32(value);
++      if (context && tag==3) name_field(context->domain,value);
++      if (context && tag==9) name_field(context->interface,value);
++      if (context && tag==12 && (len==17 || len==29) && value[1]<=len-1 &&
++          Endpoint::parse(value.subspan(1,value[1])))
++        std::copy_n(value.begin()+1,value[1],context->local.begin());
 +      if (tag==11) {
 +        if (target.protocol || (len!=1 && len!=2) || (len==2 && value[1]) ||
 +            (value[0]!=6 && value[0]!=17)) return {};
@@ -2527,10 +2534,10 @@ index 0000000..d8efab7
 +}
 diff --git a/kernel/usernet/policy.h b/kernel/usernet/policy.h
 new file mode 100644
-index 0000000..f73f5b6
+index 0000000..c544507
 --- /dev/null
 +++ b/kernel/usernet/policy.h
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,270 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// NECP policy TLV layout and constants: XNU bsd/net/necp.h. Host order on
@@ -2539,6 +2546,8 @@ index 0000000..f73f5b6
 +#include "divert.h"
 +#include <array>
 +#include <optional>
++#include <string_view>
++#include <cstring>
 +namespace usernet {
 +inline uint32_t le32(Bytes b) {
 +  return uint32_t(b[0]) | uint32_t(b[1])<<8 | uint32_t(b[2])<<16 | uint32_t(b[3])<<24;
@@ -2593,18 +2602,46 @@ index 0000000..f73f5b6
 +  uint32_t pid=0;
 +  bool active() const {return image!=ImageID{};}
 +};
-+struct Client {
++struct Identity {
 +  uint32_t pid=0,uid=0;
 +  std::array<uint8_t,16> image{};
 +  uint32_t version=0;
 +  bool platform=false;
++};
++struct Client : Identity {
++  Client()=default;
++  Client(uint32_t p,uint32_t u,ImageID img={},uint32_t ver=0,bool plat=false)
++      :Identity{p,u,img,ver,plat} {}
++  uint32_t flags=0;
++  std::array<uint8_t,28> local{};
++  char domain[256]{},interface[16]{};
 +  // image always identifies the actual caller. Only a privileged socket
 +  // delegation can supply a different effective UUID.
 +  Delegate delegate{};
 +  const ImageID& effective() const {return delegate.active()?delegate.image:image;}
 +};
++// Single-member aggregate masks use bit zero for control unit one.
++// Multiple providers require an ordered failover list. Never pick one arbitrarily.
++inline uint32_t divert_unit(uint32_t value) {
++  if (!(value&0x80000000u)) return value;
++  auto mask=value&0x7fffffffu;
++  if (!mask || mask>=0x40000000u || (mask&(mask-1))) return 0;
++  return 1u+unsigned(__builtin_ctz(mask));
++}
++template<size_t N> inline bool name_field(char (&out)[N],Bytes b) {
++  if (!b.empty() && !b.back()) b=b.first(b.size()-1);
++  if (b.empty() || b.size()>=N || std::find(b.begin(),b.end(),0)!=b.end()) return false;
++  std::copy(b.begin(),b.end(),out);out[b.size()]=0;return true;
++}
 +struct Rule {
-+  Client client{};
++  Identity client{};
++  uint32_t flag_mask=0;
++  bool negative_flags=false,local=false,empty_peer=false,range=false;
++  int8_t loop=0;
++  std::array<uint8_t,16> last{};
++  uint16_t last_port=0;
++  char name[192]{};
++  uint8_t name_type=0;
 +  ImageID real_image{};
 +  bool by_pid=false,by_uid=false,by_image=false,by_real=false;
 +  bool all_interfaces=false,platform=false,delegate_platform=false;
@@ -2629,7 +2666,7 @@ index 0000000..f73f5b6
 +      if (type==2 && !ordered && size==4) {
 +        r.order=le32(v);
 +        ordered=true;
-+      } else if (type==3 && size>=2 && !all && v[1]==0) {
++      } else if (type==3 && size>=2 && !all && (v[1]==0 || (v[1]==1 && (v[0]==24 || v[0]==31)))) {
 +        if (!v[0] && size==2 && !r.protocol && !r.length && !r.scoped() && !r.all_interfaces) all=true;
 +        else if (v[0]==6 && (size==6 || size==10) && !r.by_pid && le32(v.subspan(2))) {
 +          r.by_pid=true;r.client.pid=le32(v.subspan(2));
@@ -2649,9 +2686,17 @@ index 0000000..f73f5b6
 +          std::copy(v.begin()+2,v.end(),identity.begin());
 +          (v[0]==1?r.by_image:r.by_real)=true;
 +        }
-+        else if (v[0]==11 && size==4 && !r.protocol && v[3]==0 && (v[2]==6 || v[2]==17))
++        else if (v[0]==24 && size==6 && !r.flag_mask && le32(v.subspan(2))) {
++          r.flag_mask=le32(v.subspan(2));r.negative_flags=v[1]!=0;
++        } else if (v[0]==31 && size==2 && !r.loop) r.loop=v[1]?-1:1;
++        else if (v[0]==26 && size==2 && !r.empty_peer && !r.length) r.empty_peer=true;
++        else if ((v[0]==3 || v[0]==9) && !r.name_type && name_field(r.name,v.subspan(2))) {
++          r.name_type=v[0];
++          if (v[0]==9 && strlen(r.name)>=16) return {};
++        } else if ((v[0]==11 || v[0]==19) && size==4 && !r.protocol && v[3]==0 && (v[2]==6 || v[2]==17))
 +          r.protocol=v[2];
-+        else if (v[0]==13 && size==31 && !r.length) {
++        else if ((v[0]==12 || v[0]==13 || v[0]==20 || v[0]==21) && size==31 && !r.length && !r.empty_peer) {
++          r.local=v[0]==12 || v[0]==20;
 +          if (v[3]!=16 && v[3]!=28) return {};
 +          auto remote=Endpoint::parse(v.subspan(3,v[3]));
 +          if (!remote || v[2]>8*remote->address.size()) return {};
@@ -2660,17 +2705,28 @@ index 0000000..f73f5b6
 +          r.prefix=v[2];
 +          r.port=remote->port;
 +          std::copy(remote->address.begin(),remote->address.end(),r.addr.begin());
++        } else if ((v[0]==15 || v[0]==23) && size==58 && !r.length && !r.empty_peer) {
++          if ((v[2]!=16 && v[2]!=28) || v[30]!=v[2]) return {};
++          auto lo=Endpoint::parse(v.subspan(2,v[2])),hi=Endpoint::parse(v.subspan(30,v[30]));
++          if (!lo || !hi || lo->port>hi->port ||
++              (v[2]==28 && (le32(v.subspan(26)) || le32(v.subspan(54)))) ||
++              memcmp(lo->address.data(),hi->address.data(),lo->address.size())>0) return {};
++          r.range=true;r.length=uint8_t(lo->address.size());
++          r.port=lo->port;r.last_port=hi->port;
++          std::copy(lo->address.begin(),lo->address.end(),r.addr.begin());
++          std::copy(hi->address.begin(),hi->address.end(),r.last.begin());
 +        } else return {};
 +      } else if (type==4 && !r.result.action && size) {
 +        if (size==1 && v[0]==1) r.result.action=Decision::pass;
 +        else if (size==5 && v[0]==2) r.result={Decision::skip,le32(v.subspan(1))};
 +        else if (size==1 && v[0]==3) r.result.action=Decision::drop;
 +        else if (v[0]==6 && tunnel_unit(v.subspan(1))) r.result={Decision::tunnel,tunnel_unit(v.subspan(1))};
-+        else if (size==5 && v[0]==4 && le32(v.subspan(1))) r.result={Decision::divert,le32(v.subspan(1))};
++        else if (size==5 && v[0]==4 && divert_unit(le32(v.subspan(1)))) r.result={Decision::divert,divert_unit(le32(v.subspan(1)))};
 +        else return {};
 +      } else return {};
 +    }
-+    if (!ordered || !r.result.action || (r.by_real && !r.by_image) || !(all || r.all_interfaces || r.protocol || r.length || r.scoped())) return {};
++    if ((r.name_type || r.empty_peer) && r.result.action!=Decision::skip) return {};
++    if (!ordered || !r.result.action || (r.by_real && !r.by_image) || !(all || r.all_interfaces || r.name_type || r.loop || r.flag_mask || r.empty_peer || r.protocol || r.length || r.scoped())) return {};
 +    return r;
 +  }
 +  bool matches(const Endpoint& dst,uint16_t proto,const Client& caller={}) const {
@@ -2682,11 +2738,39 @@ index 0000000..f73f5b6
 +    if ((by_pid && client.pid!=caller.pid) || (by_uid && client.uid!=caller.uid) ||
 +        (by_image && client.image!=caller.effective()) ||
 +        (by_real && real_image!=caller.image)) return false;
-+    if ((protocol && protocol!=proto) || (port && port!=dst.port)) return false;
++    if (protocol && protocol!=proto) return false;
++    if (flag_mask && (((caller.flags&flag_mask)==flag_mask)==negative_flags)) return false;
++    if (loop) {
++      auto ip=dst.address;
++      bool is_loop=(ip.size()==4 && ip[0]==127) || (ip.size()==16 && ip[15]==1 &&
++                    std::all_of(ip.begin(),ip.end()-1,[](uint8_t v){return !v;}));
++      if (is_loop!=(loop>0)) return false;
++    }
++    if (name_type==9 && strcmp(name,caller.interface)) return false;
++    if (name_type==3) {
++      std::string_view host(caller.domain),suffix(name);
++      if (host.size()<suffix.size()) return false;
++      auto start=host.size()-suffix.size();
++      if (start && host[start-1]!='.') return false;
++      auto lower=[](char c){return c>='A' && c<='Z'?c+32:int(c);};
++      for (size_t i=0;i<suffix.size();++i) if (lower(host[start+i])!=lower(suffix[i])) return false;
++    }
++    if (empty_peer && (!std::all_of(dst.address.begin(),dst.address.end(),[](auto x){return !x;}) || dst.port)) return false;
 +    if (!length) return true;
-+    if (dst.address.size()!=length) return false;
++    Endpoint ep=dst;
++    if (local) {
++      if (caller.local[0]>caller.local.size()) return false;
++      auto src=Endpoint::parse(Bytes(caller.local).first(caller.local[0]));
++      if (!src) return false;
++      ep=*src;
++    }
++    if (ep.address.size()!=length) return false;
++    if (range) return memcmp(ep.address.data(),addr.data(),length)>=0 &&
++        memcmp(ep.address.data(),last.data(),length)<=0 &&
++        ((!port && !last_port) || (ep.port>=port && ep.port<=last_port));
++    if (port && port!=ep.port) return false;
 +    for (unsigned i=0;i<prefix;++i)
-+      if ((dst.address[i/8]^addr[i/8]) & (128u>>(i%8))) return false;
++      if ((ep.address[i/8]^addr[i/8]) & (128u>>(i%8))) return false;
 +    return true;
 +  }
 +};
@@ -3198,10 +3282,10 @@ index 0000000..00de76d
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..1918b7c
+index 0000000..e0c19fd
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1250 @@
+@@ -0,0 +1,1293 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -3276,6 +3360,7 @@ index 0000000..1918b7c
 +  Interface config;
 +  Routes routes;
 +  uint32_t revision=0;
++  uint32_t lookups=0,writes=0,accepted=0;
 +};
 +enum class Event { route_input,policy_error,flags,reference,release,attach,group,rejected,close,link,route,policy,select,ioctl,connect,relay,total };
 +// Separate from the policy lock: tracing must never acquire state->lock.
@@ -3284,7 +3369,7 @@ index 0000000..1918b7c
 +  static constexpr unsigned capacity=160;
 +  struct Limit {uint64_t second=0;unsigned count=0,skipped=0;};
 +  Limit limits[unsigned(Event::total)]{};
-+  char first_policy[256]{},first_write[256]{},first_rejection[256]{},first_down[256]{},first_route[256]{};
++  char first_snapshot[256]{},first_policy[256]{},first_write[256]{},first_rejection[256]{},first_down[256]{},first_route[256]{};
 +  char lines[capacity][256]{};
 +  uint64_t next=0;
 +};
@@ -3328,6 +3413,8 @@ index 0000000..1918b7c
 +      memcpy(h.first_rejection,line,sizeof line);
 +    if (kind==Event::flags && !h.first_down[0] && strstr(msg,"request=down errno=0"))
 +      memcpy(h.first_down,line,sizeof line);
++    if (kind==Event::link && !h.first_snapshot[0] && !strncmp(msg,"down snapshot ",14))
++      memcpy(h.first_snapshot,line,sizeof line);
 +    if (kind==Event::policy_error && !h.first_policy[0])
 +      memcpy(h.first_policy,line,sizeof line);
 +    if (kind==Event::route_input && !h.first_write[0] && strstr(msg,"stage=write "))
@@ -3408,6 +3495,7 @@ index 0000000..1918b7c
 +    auto& t=state->tunnels[slot];
 +    t.routes={};
 +    t.config={};
++    t.lookups=t.writes=t.accepted=0;
 +    ++t.revision;
 +  }
 +  refresh_locked();
@@ -3427,10 +3515,24 @@ index 0000000..1918b7c
 +  for (slot=max_tunnels;slot<control_count;++slot)
 +    if (!live(control(slot)) && workers[slot]==-1) break;
 +  if (slot==control_count) return ENOSPC;
-+  if (!unit) do {
-+    unit=state->next_unit++;
-+    if (state->next_unit>65534) state->next_unit=1;
-+  } while (group_slot(unit)!=control_count);
++  // Aggregate NECP results address units 1..30. Never recycle a
++  // number still referenced by an applied policy or a pending draft.
++  auto reserved=[](uint32_t n) {
++    for (const auto& g:state->policies.groups) if (g.key.pid)
++      for (auto set:{&g.applied,&g.draft})
++        for (unsigned i=0;i<set->count;++i) {
++          const auto& r=set->slots[i].rule.result;
++          if (r.action==Decision::divert && r.unit==n) return true;
++        }
++    return false;
++  };
++  if (unit) return unit>30?EINVAL:reserved(unit)?EBUSY:0;
++  for (unsigned i=0;i<30;++i) {
++    auto n=state->next_unit++;
++    if (state->next_unit>30) state->next_unit=1;
++    if (group_slot(n)==control_count && !reserved(n)) {unit=n;return 0;}
++  }
++  return ENOSPC;
 +  return 0;
 +}
 +uint64_t socket_id(int fd) {
@@ -3456,20 +3558,18 @@ index 0000000..1918b7c
 +// may retire a never-used group after the manager drops all its aliases.
 +static void failed_start_locked(pid_t manager,const PolicyTable::Group& session) {
 +  if (!session.key.invalid || session.key.pid!=manager) return;
++  const auto& tx=session.key.tx;
++  if (tx.multiple || (!tx.unit && !tx.provider)) return;
 +  Control *candidate=nullptr;
 +  for (auto& c:state->proxies) {
-+    auto& s=c.startup;
++    const auto& s=c.startup;
 +    if (!c.owner || s.manager!=manager || !s.provider || s.ambiguous || s.used ||
-+        s.manager_fds.none()) continue;
-+    for (unsigned i=0;i<session.draft.count;++i) {
-+      const auto& r=session.draft.slots[i].rule;
-+      if (r.result.action!=Decision::skip || !r.by_pid || !r.by_image ||
-+          r.client.pid!=s.provider) continue;
-+      if (candidate && candidate!=&c) return;
-+      candidate=&c;
-+    }
++        s.manager_fds.none() || (tx.unit && tx.unit!=c.unit) ||
++        (tx.provider && tx.provider!=s.provider)) continue;
++    if (candidate) return;
++    candidate=&c;
 +  }
-+  if (candidate) {
++  if (candidate && !candidate->startup.failed) {
 +    candidate->startup.failed=true;
 +    trace(Event::policy_error,"provider draft rejected unit=%u gen=%u rules=%u",
 +          candidate->unit,candidate->generation,session.draft.count);
@@ -3630,6 +3730,7 @@ index 0000000..1918b7c
 +  if (h.first_rejection[0]) {
 +    result+="first_rejection ";result+=h.first_rejection;result+='\n';
 +  }
++  if (h.first_snapshot[0]) {result+="first_snapshot ";result+=h.first_snapshot;result+='\n';}
 +  if (h.first_policy[0]) {result+="first_provider_error ";result+=h.first_policy;result+='\n';}
 +  if (h.first_write[0]) {result+="first_tunnel_write ";result+=h.first_write;result+='\n';}
 +  if (h.first_down[0]) {result+="first_down ";result+=h.first_down;result+='\n';}
@@ -3915,9 +4016,14 @@ index 0000000..1918b7c
 +  uint32_t op=uint32_t(a[1]);
 +  shm::Hold guard(state->lock);
 +  if (int e=state->policies.action(pid,fd,op,in,out,a[5])) {
++    if (op==1 && e==ENOBUFS) {
++      auto *g=state->policies.get(pid,fd);
++      if (g) trace(Event::policy_error,"policy buffer fd=%d count=%u limit=%u bytes=%zu output=%llu",
++                   fd,g->draft.count,PolicyTable::capacity,in.size(),static_cast<unsigned long long>(a[5]));
++    }
 +    if (op==1 || op==4) {
 +      auto *session=state->policies.get(pid,fd);
-+      if (session) failed_start_locked(pid,*session);
++      if (session && (op==4 || session->key.tx.unit)) failed_start_locked(pid,*session);
 +    }
 +    // Summarize NECP types only. Never log the condition value or identifier.
 +    unsigned condition=0,result=0,conditions=0,order=0;
@@ -3934,7 +4040,7 @@ index 0000000..1918b7c
 +      if (tag==4) result=fields[0];
 +      fields=fields.subspan(length);
 +    }
-+    trace(op==1 && types==0x106?Event::policy_error:Event::policy,"policy fd=%d action=%u bytes=%zu errno=%d order=%u conditions=%u last_type=%u result_type=%u types=%llx",
++    trace(op==1?Event::policy_error:Event::policy,"policy fd=%d action=%u bytes=%zu errno=%d order=%u conditions=%u last_type=%u result_type=%u types=%llx",
 +          fd,op,in.size(),e,order,conditions,condition,result,static_cast<unsigned long long>(types));
 +    return fail(e);
 +  }
@@ -4053,7 +4159,12 @@ index 0000000..1918b7c
 +      for (auto& r:t.routes.entries) if (r.bytes==4) r={};
 +      break;
 +    }
-+    case 0x80206910: c.flags=(c.flags&~1u)|(data[0]&1);break;
++    case 0x80206910:
++      if ((data[0]&1) && !(c.flags&1)) t.lookups=t.writes=t.accepted=0;
++      if (!(data[0]&1) && (c.flags&1))
++        trace(Event::link,"down snapshot index=%u gen=%u owner=%d ready=%d queries=%u writes=%u accepted=%u",
++              unsigned(c.index),c.generation,t.ctl.owner,t.ctl.usable,t.lookups,t.writes,t.accepted);
++      c.flags=(c.flags&~1u)|(data[0]&1);break;
 +    case 0x80206934:
 +      memcpy(&c.mtu,data,4);
 +      if (c.mtu<1280 || c.mtu>USERNET_MAX_MTU) return EINVAL;
@@ -4108,6 +4219,13 @@ index 0000000..1918b7c
 +int route(Packet& packet) {
 +  if (!state || !state->active.load()) return -1;
 +  shm::Hold guard(state->lock);
++  if (packet.size()>=6) {
++    unsigned index=packet[4]+256u*packet[5];
++    for (auto& t:state->tunnels) if (t.config.present && (!index || index==t.config.index)) {
++      if (packet[3]==4) ++t.lookups;
++      if (packet[3]>=1 && packet[3]<=3) ++t.writes;
++    }
++  }
 +  if (packet.size()>=94 && packet[3]==4) {
 +    if (packet[92]>packet.size()-92) return -1;
 +    auto dst=Endpoint::parse(Bytes(packet).subspan(92,packet[92]));
@@ -4140,6 +4258,7 @@ index 0000000..1918b7c
 +    return failure;
 +  }
 +  trace(Event::route,"route op=%u index=%u gen=%u errno=0",unsigned(packet[3]),unsigned(chosen->config.index),chosen->config.generation);
++  ++chosen->accepted;
 +  chosen->routes=staged;
 +  ++state->epoch;
 +  return 0;
@@ -4277,6 +4396,14 @@ index 0000000..1918b7c
 +  if (getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&size)) return errno;
 +  auto caller=current_client();
 +  caller.delegate=delegate;
++  sockaddr_storage local_addr{};
++  socklen_t local_size=sizeof local_addr;
++  if (!getsockname(fd,reinterpret_cast<sockaddr*>(&local_addr),&local_size) &&
++      (local_addr.ss_family==AF_INET || local_addr.ss_family==AF_INET6)) {
++    bool v6=local_addr.ss_family==AF_INET6;
++    memcpy(caller.local.data(),&local_addr,v6?28:16);
++    caller.local[0]=v6?28:16;caller.local[1]=v6?30:2;
++  }
 +  if (!caller.pid) return ESRCH;
 +  bool proxy=false;
 +  uint32_t generation,epoch,mtu;
@@ -4816,10 +4943,10 @@ index 0000000..10a929e
 +#endif
 diff --git a/kernel/usernet/table.h b/kernel/usernet/table.h
 new file mode 100644
-index 0000000..0a4e9aa
+index 0000000..b62180c
 --- /dev/null
 +++ b/kernel/usernet/table.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,169 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -4830,9 +4957,24 @@ index 0000000..0a4e9aa
 +// Bounded, pointer-free storage; the caller holds the process-shared lock.
 +// Multiple independent system policy sessions can be open simultaneously.
 +struct PolicyTable {
-+  struct Entry {int pid=0,fd=-1;uint32_t next=0;bool invalid=false;};
++  static constexpr unsigned capacity=192;
++  struct Transaction {
++    uint32_t provider=0,unit=0;
++    bool multiple=false;
++    void observe(const Rule& r) {
++      if (r.result.action==Decision::skip && r.by_pid && r.by_image) {
++        if (provider && provider!=r.client.pid) multiple=true;
++        provider=r.client.pid;
++      }
++      if (r.result.action==Decision::divert) {
++        if (unit && unit!=r.result.unit) multiple=true;
++        unit=r.result.unit;
++      }
++    }
++  };
++  struct Entry {int pid=0,fd=-1;uint32_t next=0;bool invalid=false,rejected=false;Transaction tx{};};
 +  struct Slot {uint32_t id=0;Rule rule{};uint16_t size=0;uint8_t raw[256]{};};
-+  struct Set {unsigned priority=10,count=0;Slot slots[64]{};};
++  struct Set {unsigned priority=10,count=0;Slot slots[capacity]{};};
 +  struct Group {Entry key;std::bitset<65536> aliases{};Set draft,applied;};
 +  // nesessionmanager opens separate sessions per priority and service.
 +  Group groups[32]{};
@@ -4873,8 +5015,13 @@ index 0000000..0a4e9aa
 +    if (op==8) return in.empty()?0:EINVAL;
 +    auto& s=g->draft;
 +    if (op==1) {
++      if (g->key.rejected) {
++        g->key.invalid=g->key.rejected=false;
++        g->key.tx={};
++      }
 +      auto rule=Rule::decode(in);
-+      if (!rule || in.size()>sizeof(Slot::raw) || s.count==64 || cap<4) {
++      if (rule) g->key.tx.observe(*rule);
++      if (!rule || in.size()>sizeof(Slot::raw) || s.count>=capacity || cap<4) {
 +        g->key.invalid=true;return !rule?ENOTSUP:ENOBUFS;
 +      }
 +      for (unsigned i=0;i<s.count;++i) if(s.slots[i].rule.order==rule->order) {
@@ -4882,6 +5029,10 @@ index 0000000..0a4e9aa
 +        // can share one order while an old PID is being retired.
 +        if (rule->result.action==Decision::skip &&
 +            s.slots[i].rule.result.action==Decision::skip) continue;
++        const auto& prev=s.slots[i].rule;
++        if (rule->result.action==Decision::divert && prev.result.action==Decision::divert &&
++            rule->result.unit==prev.result.unit && rule->protocol && prev.protocol &&
++            rule->protocol!=prev.protocol) continue;
 +        g->key.invalid=true;return EEXIST;
 +      }
 +      auto& slot=s.slots[s.count++];
@@ -4908,7 +5059,14 @@ index 0000000..0a4e9aa
 +    }
 +    if (!in.empty()) return ENOTSUP;
 +    if (op==4) {
-+      if (g->key.invalid) return ENOTSUP;
++      if (g->key.invalid) {
++        // Discard every partial rule. Preserve the committed snapshot and
++        // the failing transaction identity until the next mutation.
++        if (!g->key.rejected) s=g->applied;
++        g->key.rejected=true;
++        return ENOTSUP;
++      }
++      g->key.tx={};
 +      g->applied=s;
 +      auto *slots=g->applied.slots;
 +      std::sort(slots,slots+s.count,[](const Slot& a,const Slot& b){return a.rule.order==b.rule.order?a.id<b.id:a.rule.order<b.rule.order;});
@@ -4923,7 +5081,7 @@ index 0000000..0a4e9aa
 +      }
 +      return 0;
 +    }
-+    if (op==6) {s.count=0;g->key.invalid=false;return 0;}
++    if (op==6) {s.count=0;g->key.invalid=g->key.rejected=false;g->key.tx={};return 0;}
 +    return ENOTSUP;
 +  }
 +  Decision match(Bytes sa,unsigned proto,const Client& caller={},uint32_t own_group=0) const {
@@ -6288,10 +6446,10 @@ index 0000000..852cec0
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..dcedd6a
+index 0000000..6aa229c
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,129 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "path_query.h"
 +#include "completion.h"
@@ -6312,6 +6470,17 @@ index 0000000..dcedd6a
 +  Client caller{42,501,{1}};
 +  Packet v4{16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0},v6(28);
 +  v6[0]=28;v6[1]=30;v6[2]=1;v6[3]=187;v6[8]=253;v6[23]=1;
++  {
++    Client scoped=caller;
++    auto raw=params(v4,6);
++    raw.insert(raw.end(),{250,4,0,0,0,3,0,0,0,9,3,0,0,0,'l','o','0',
++                          3,3,0,0,0,'a','.','b',12,17,0,0,0,32});
++    raw.insert(raw.end(),v4.begin(),v4.end());
++    auto scoped_target=Target::decode(raw,&scoped);
++    assert(scoped_target.protocol==6 && scoped.flags==3 && !strcmp(scoped.interface,"lo0"));
++    assert(!strcmp(scoped.domain,"a.b") && !memcmp(scoped.local.data(),v4.data(),16));
++    assert(scoped.pid==caller.pid && scoped.image==caller.image);
++  }
 +  auto check=[&](const Packet& addr,unsigned protocol) {
 +    auto b=params(addr,protocol);
 +    auto q=Target::decode(b);
@@ -6886,10 +7055,10 @@ index 0000000..2239ffa
 +}
 diff --git a/tests/host/usertable.cpp b/tests/host/usertable.cpp
 new file mode 100644
-index 0000000..1e5fca2
+index 0000000..6b3ce2a
 --- /dev/null
 +++ b/tests/host/usertable.cpp
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,219 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "table.h"
 +#include <cassert>
@@ -6900,6 +7069,62 @@ index 0000000..1e5fca2
 +  auto t=std::make_unique<PolicyTable>();
 +  Packet in={2,4,0,0,0,1,0,0,0,3,4,0,0,0,11,0,6,0,4,5,0,0,0,4,7,0,0,0};
 +  Packet sa={16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0},out,id;
++  {
++    auto tlv=[](Packet& out,uint8_t tag,Packet data) {
++      assert(data.size()<256);
++      out.insert(out.end(),{tag,uint8_t(data.size()),0,0,0});
++      out.insert(out.end(),data.begin(),data.end());
++    };
++    auto divert=[&](uint8_t proto,uint8_t bit) {
++      Packet p;tlv(p,2,{54,39,0,0});tlv(p,4,{4,bit,0,0,128});
++      tlv(p,3,{8,0});tlv(p,3,{11,0,proto,0});tlv(p,3,{24,1,3,0,0,0});tlv(p,3,{31,1});
++      return p;
++    };
++    auto tcp=divert(6,128),udp=divert(17,128);
++    assert(!Rule::decode(divert(6,3)) && !Rule::decode(divert(6,0)));
++    for (unsigned i=0;i<30;i++) assert(divert_unit(0x80000000u|(1u<<i))==i+1);
++    assert(!t->open(19,14));
++    for (auto p:{tcp,udp}) assert(!t->action(19,14,1,p,out,4));
++    assert(!t->action(19,14,4,{},out,0));
++    Client c{42,501};c.flags=1;
++    assert(t->match(sa,6,c).unit==8 && t->match(sa,17,c).unit==8);
++    auto loop=sa;loop[4]=127;assert(!t->match(loop,6,c).unit);
++    c.flags=3;assert(!t->match(sa,6,c).unit);
++    c.flags=0;
++    Packet skip;tlv(skip,2,{1,0,0,0});tlv(skip,4,{2,0,0,0,0});tlv(skip,3,{8,0});
++    Packet sub{12,0,24};sub.insert(sub.end(),sa.begin(),sa.end());sub.resize(31);
++    auto prefix=skip;tlv(prefix,3,sub);
++    auto dst=*Endpoint::parse(sa);
++    auto r=Rule::decode(prefix);assert(r&&!r->matches(dst,6,c));
++    std::copy(sa.begin(),sa.end(),c.local.begin());
++    assert(r->matches(dst,6,c));c.local[5]++;assert(!r->matches(dst,6,c));
++    sub[0]=21;prefix=skip;tlv(prefix,3,sub);
++    assert(Rule::decode(prefix)->matches(dst,6,c));
++    Packet range(58);range[0]=23;
++    for (int off:{2,30}) std::copy(sa.begin(),sa.end(),range.begin()+off);
++    range[37]+=4;range[33]+=2;auto p=skip;tlv(p,3,range);
++    r=Rule::decode(p);assert(r&&r->matches(dst,6,c));
++    auto end=sa;end[7]+=4;end[3]+=2;
++    assert(r->matches(*Endpoint::parse(end),6,c));end[7]++;assert(!r->matches(*Endpoint::parse(end),6,c));
++    range[37]=0;p=skip;tlv(p,3,range);assert(!Rule::decode(p));
++    p=skip;tlv(p,3,{3,0,'a','.','b'});assert(name_field(c.domain,Packet{'A','.','B'}));
++    assert(Rule::decode(p)->matches(dst,6,c));
++    strcpy(c.domain,"ba.b");assert(!Rule::decode(p)->matches(dst,6,c));
++    p=skip;tlv(p,3,{9,0,'e','n','0'});strcpy(c.interface,"en0");assert(Rule::decode(p)->matches(dst,6,c));
++    p=skip;tlv(p,3,{26,0});assert(!Rule::decode(p)->matches(dst,6,c));
++    for (unsigned round=0;round<100;round++) {
++      for (unsigned i=2;i<PolicyTable::capacity;i++) assert(!t->action(19,14,1,skip,out,4));
++      assert(t->action(19,14,1,skip,out,4)==ENOBUFS);
++      assert(t->action(19,14,4,{},out,0)==ENOTSUP);
++      assert(t->get(19,14)->draft.count==2 && t->match(sa,6,c).unit==8);
++    }
++    assert(!t->action(19,14,6,{},out,0));
++    for (unsigned i=0;i<PolicyTable::capacity;i++) assert(!t->action(19,14,1,skip,out,4));
++    assert(!t->action(19,14,4,{},out,0));
++    assert(!t->action(19,14,5,{},out,4096)&&out.size()==9*PolicyTable::capacity);
++    t->close(19,14);
++    puts("aggregate divert, paired TCP/UDP, flags, loopback, prefixes, ranges, DNS exclusions, 192 slots and 100 rollbacks OK");
++  }
 +  // Same 72-byte layout as the failing NECP exclusion. Either UUID
 +  // alone must leave the following divert rule in effect.
 +  {
