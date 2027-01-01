@@ -131,7 +131,7 @@ index 76b63fe..a0be107 100644
      last_dns = dns;
      have = up;
 diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
-index 85d9915..1398bed 100644
+index 85d9915..980495f 100644
 --- a/kernel/bsd.cpp
 +++ b/kernel/bsd.cpp
 @@ -1,6 +1,10 @@
@@ -164,7 +164,14 @@ index 85d9915..1398bed 100644
        if (!prepare_datagram(fd, &iov, 1, 0)) return Sys::fail(d::EAGAIN_);
        prepare_file_read(fd, &iov, 1, nullptr);
        auto do_read = [&] {
-@@ -4664,6 +4673,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+@@ -4660,10 +4669,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+         r = do_read();
+         if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = do_read();
+       } while (call.again(r));
++#ifdef IDROID_USERNET
++      if (r>0) usernet::divert_read(fd,size_t(r),false,false);
++#endif
+       return transfer(a[0], false, host(r));
      }
      case B_write: case B_write_nocancel: case B_guarded_write_np: {
        int fd = static_cast<int>(a[0]);
@@ -174,7 +181,7 @@ index 85d9915..1398bed 100644
        if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
        if (g_carplay && stale_carplay_socket(fd)) return Sys::fail(d::err(ENETUNREACH));
        bool guarded = n == B_guarded_write_np;
-@@ -4765,6 +4777,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+@@ -4765,6 +4780,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
        iovec iovs[1024];
        if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
        threads::BlockingGuard bg(threads::fd_may_block(fd));
@@ -185,7 +192,14 @@ index 85d9915..1398bed 100644
        if (const uint64_t watcher = fsevents::watcher(fd)) return readv_watcher(watcher, fd, iovs, cnt);
        if (!prepare_datagram(fd, iovs, cnt, 0)) return Sys::fail(d::EAGAIN_);
        prepare_file_read(fd, iovs, cnt, nullptr);
-@@ -4789,13 +4805,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+@@ -4785,17 +4804,24 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+           if (hit) r = do_readv();
+         }
+       } while (call.again(r));
++#ifdef IDROID_USERNET
++      if (r>0) usernet::divert_read(fd,size_t(r),false,false);
++#endif
+       return transfer(a[0], false, host(r));
      }
      case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
        int fd = static_cast<int>(a[0]);
@@ -204,7 +218,7 @@ index 85d9915..1398bed 100644
          iovec ctl_iov[64];
          if (int e = copy_guest_iovecs(args[0], count, ctl_iov, 64)) return Sys::fail(e);
          std::vector<uint8_t> flat;
-@@ -4808,6 +4828,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+@@ -4808,6 +4834,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                         ctl_iov[k].iov_len))
              return Sys::fail(d::EFAULT_);
          }
@@ -212,7 +226,7 @@ index 85d9915..1398bed 100644
          return net_ctl_write(fd, flat.data(), flat.size());
        }
        // sendmsg would send an empty datagram for zero vectors and return
-@@ -5293,6 +5314,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+@@ -5293,6 +5320,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
          return host(ioctl(fd, 0x5410u, &hpgrp));
        }
        Sys net_res;
@@ -228,7 +242,7 @@ index 85d9915..1398bed 100644
        if (wifi::handle_ioctl(fd, req, a[2], &net_res)) return net_res;
        if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
        switch (req) {
-@@ -5304,7 +5334,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+@@ -5304,7 +5340,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
            char name[96];
            if (!a[2] || a[2] > UINT64_MAX - 100 || !copy_in(name, a[2] + 4, sizeof name))
              return Sys::fail(d::EFAULT_);
@@ -380,7 +394,7 @@ index eca51b7..9c297c6 100644
        // anything else is ENOTDIR (the resolver drops the slash).
        size_t len = strlen(name);
 diff --git a/kernel/bsd_if.cpp b/kernel/bsd_if.cpp
-index b44c15c..882af1a 100644
+index b44c15c..06a6ef8 100644
 --- a/kernel/bsd_if.cpp
 +++ b/kernel/bsd_if.cpp
 @@ -3,6 +3,10 @@
@@ -518,7 +532,7 @@ index b44c15c..882af1a 100644
      return read_blob(out.data(), out.size(), oldp, oldlenp);
    }
    return Sys::fail(d::ENOENT_);
-@@ -460,19 +514,41 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
+@@ -460,19 +514,46 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
  
  // configd listens for its own route acknowledgements. As the actual route belongs
  // to Android, requests don't change it. Return an error if no reply could be queued.
@@ -549,6 +563,11 @@ index b44c15c..882af1a 100644
 +#ifdef IDROID_USERNET
 +  const unsigned op=packet[3];
 +  const int err=usernet::route(packet);
++  if (op==4 && err<0 && packet.size()>=108 && packet[93]==2) {
++    auto info=net_if_info();
++    if (info.has_default && usernet::Routes::ethernet_get(packet,info.addr,info.gateway))
++      usernet::route_event("get_en0",op,0);
++  }
 +  if (op!=4) usernet::route_event("write",op,err);
 +  if (err>0) return Sys::fail(d::err(err));
 +#endif
@@ -563,7 +582,7 @@ index b44c15c..882af1a 100644
  }
  
  // SIOCGIFCONF on Darwin arm64 uses 4-byte packing, including the user pointer.
-@@ -483,7 +559,11 @@ Sys interface_list(uint64_t arg) {
+@@ -483,7 +564,11 @@ Sys interface_list(uint64_t arg) {
    if (conf.size < 0) return Sys::fail(d::EINVAL_);
    NetIfInfo en = net_if_info();
    const auto link = wifi::carplay_link();
@@ -576,7 +595,7 @@ index b44c15c..882af1a 100644
    int count = 0;
    memcpy(entries[count], "lo0", 3);
    put_sin(entries[count] + 16, htonl(0x7f000001));
-@@ -498,6 +578,15 @@ Sys interface_list(uint64_t arg) {
+@@ -498,6 +583,15 @@ Sys interface_list(uint64_t arg) {
      put_sin(entries[count] + 16, en.addr);
      count++;
    }
@@ -592,7 +611,7 @@ index b44c15c..882af1a 100644
    int32_t len = count * 32;
    if (conf.buf) {
      len = std::min(len, conf.size / 32 * 32);
-@@ -595,6 +684,61 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+@@ -595,6 +689,61 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
    // A single ifreq (or the same name prefix in the larger requests).
    char name[17] = {};
    if (!copy_in(name, arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
@@ -654,7 +673,7 @@ index b44c15c..882af1a 100644
    bool lo = !strcmp(name, "lo0");
    if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
    auto answer = [&](const auto& v) {
-@@ -612,14 +756,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+@@ -612,14 +761,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
        return answer(sa);
      }
      case 0xc030694cu: {  // SIOCGIFINFO_IN6, in6_ondireq (bsd/netinet6/nd6.h)
@@ -695,22 +714,23 @@ index 259b591..3da0ae6 100644
    return Sys::ok(static_cast<uint64_t>(fd));
  }
 diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
-index b4da9a3..2839e40 100644
+index b4da9a3..123b2bb 100644
 --- a/kernel/bsd_net.cpp
 +++ b/kernel/bsd_net.cpp
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,12 @@
  // SPDX-License-Identifier: GPL-3.0-or-later
  
  // Darwin Internet sockets and Network.framework's network path queries.
 +#ifdef IDROID_USERNET
 +#include "usernet/runtime.h"
++#include "usernet/control.h"
 +#include "usernet/udp_record.h"
 +#endif
 +#include <time.h>
  #ifdef __ANDROID__
  #include <android/api-level.h>
  #endif
-@@ -62,12 +67,16 @@
+@@ -62,12 +68,16 @@
  #include "shm.h"
  #include "tcp_endpoints.h"
  #include "trap.h"
@@ -727,7 +747,7 @@ index b4da9a3..2839e40 100644
  bool net_lo_reconnect(int fd);
  bool net_ctl_fd(int fd);
  bool local_dgram(int fd);
-@@ -272,6 +281,9 @@ struct IcmpState {
+@@ -272,6 +282,9 @@ struct IcmpState {
  };
  
  struct SocketMeta {
@@ -737,7 +757,7 @@ index b4da9a3..2839e40 100644
    std::atomic<uint8_t> recv_cmsg_mask{0};
    std::atomic<uint8_t> reuse_mask{0};
    std::atomic<bool> is_icmp_v4{false};
-@@ -1132,6 +1144,9 @@ Sys open_route_socket(int type) {
+@@ -1132,6 +1145,9 @@ Sys open_route_socket(int type) {
    set_local_dgram(fd, true);
    meta_install_fresh(fd, false);
    g_has_routes = true;
@@ -747,7 +767,7 @@ index b4da9a3..2839e40 100644
    return Sys::ok(fd);
  }
  
-@@ -1178,10 +1193,28 @@ void ctl_register(int fd, int peer) {
+@@ -1178,10 +1194,28 @@ void ctl_register(int fd, int peer) {
    g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
  }
  
@@ -777,7 +797,7 @@ index b4da9a3..2839e40 100644
        s.ctl_id = ctl_id;
        if (ctl_id == kNstatCtlId) {
          int buf = 512 * 1024;
-@@ -1189,9 +1222,10 @@ void ctl_connect(int fd, uint32_t ctl_id) {
+@@ -1189,9 +1223,10 @@ void ctl_connect(int fd, uint32_t ctl_id) {
          setsockopt(s.peer, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
          g_has_nstat.store(true, std::memory_order_release);
        }
@@ -789,7 +809,7 @@ index b4da9a3..2839e40 100644
  }
  
  void ctl_close(int fd) {
-@@ -1714,6 +1748,14 @@ bool check_tcp_unconnected(int fd) {
+@@ -1714,6 +1749,14 @@ bool check_tcp_unconnected(int fd) {
    return false;
  }
  
@@ -804,7 +824,7 @@ index b4da9a3..2839e40 100644
  struct SocketSendMode {
    int host_flags = 0;
    bool suppress_sigpipe = false;
-@@ -3399,14 +3441,49 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3399,14 +3442,49 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
        return Sys::fail(e);
      } else {
        bool done;
@@ -821,14 +841,14 @@ index b4da9a3..2839e40 100644
 +      ) {
 +        if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
 +      }
-+    }
-+    if (h.name) {
-+      msg.msg_name = peer.ptr();
-+      msg.msg_namelen = peer.len;
      }
 -    msg.msg_name = peer.ptr();
 -    msg.msg_namelen = peer.len;
-   }
++    if (h.name) {
++      msg.msg_name = peer.ptr();
++      msg.msg_namelen = peer.len;
++    }
++  }
 +#ifdef IDROID_USERNET
 +  if (unsigned limit=usernet::multi_limit(fd)) {
 +    if (!receive && h.control_len) return Sys::fail(d::err(EOPNOTSUPP));
@@ -847,7 +867,7 @@ index b4da9a3..2839e40 100644
 +    h.control_len=0;h.flags=truncated?0x10u:0;
 +    if (!copy_out(addr,&h,sizeof h)) return Sys::fail(d::EFAULT_);
 +    return host(result);
-+  }
+   }
 +#endif
    std::vector<uint8_t> control;
    if (!receive) {
@@ -858,7 +878,7 @@ index b4da9a3..2839e40 100644
        std::vector<uint8_t> flat;
        for (int32_t i = 0; i < h.count; ++i) {
          if (iovs[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
-@@ -3417,6 +3494,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3417,6 +3495,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
              return Sys::fail(d::EFAULT_);
          }
        }
@@ -866,7 +886,7 @@ index b4da9a3..2839e40 100644
        return net_ctl_write(fd, flat.data(), flat.size());
      }
      if (is_icmp_v4_fd(fd)) {
-@@ -3604,6 +3682,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+@@ -3604,6 +3683,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
    };
    if (h.name) {
      peer.len = msg.msg_namelen;
@@ -877,7 +897,20 @@ index b4da9a3..2839e40 100644
      if (!peer.write(h.name, &h.name_len)) {
        close_raw_rights();
        return Sys::fail(d::EFAULT_);
-@@ -3731,7 +3813,13 @@ Sys open_socket(int domain, int type, int protocol) {
+@@ -3629,6 +3712,12 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
+   } else {
+     h.control_len = 0;
+   }
++#ifdef IDROID_USERNET
++  // XNU ctl_enqueuembuf(..., CTL_DATA_EOR) preserves packet boundaries.
++  // Linux AF_UNIX SEQPACKET does not reliably set MSG_EOR.
++  if (r>0 && usernet::divert_read(fd,size_t(r),flags&MSG_PEEK,msg.msg_flags&MSG_TRUNC,true))
++    msg.msg_flags=usernet::record_flags(msg.msg_flags);
++#endif
+   h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
+             ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
+             ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u) |
+@@ -3731,7 +3820,13 @@ Sys open_socket(int domain, int type, int protocol) {
    if (domain == 32 && protocol == 2) {
      // Keep the other end of the inert kernel control socket outside the guest's fd range.
      int pair[2];
@@ -892,7 +925,7 @@ index b4da9a3..2839e40 100644
      int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
      close(pair[1]);
      if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
-@@ -3872,6 +3960,22 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
+@@ -3872,6 +3967,22 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
  }
  
  Sys connect_socket(int fd, Address& dst) {
@@ -915,7 +948,7 @@ index b4da9a3..2839e40 100644
    if (int e = route_carplay(fd, dst)) {
      kevent::socket_ready(fd);
      return Sys::fail(e);
-@@ -3936,6 +4040,10 @@ Sys option_result(const uint64_t* a, const T& value) {
+@@ -3936,6 +4047,10 @@ Sys option_result(const uint64_t* a, const T& value) {
  Sys socket_error(int fd, const uint64_t* a) {
    socklen_t n = 0;
    if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
@@ -926,7 +959,22 @@ index b4da9a3..2839e40 100644
    int value = 0;
    socklen_t size = sizeof value;
    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-@@ -4417,6 +4525,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -3953,8 +4068,13 @@ Sys queued_bytes(int fd, const uint64_t* a, bool read) {
+     socklen_t n = sizeof listening;
+     if (error != EINVAL || getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &n) || !listening)
+       return Sys::fail(d::err(error));
+-    bytes = 0;
++    return option_result(a, 0);
+   }
++#ifdef IDROID_USERNET
++  uint32_t ctl[8]{};
++  if (read && bytes>0 && usernet::address(fd,ctl) && ctl[1]==usernet::divert)
++    bytes=usernet::first_record_size(fd,bytes);
++#endif
+   return option_result(a, bytes);
+ }
+
+@@ -4417,6 +4537,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      }
      return Sys::ok();
    }
@@ -960,7 +1008,7 @@ index b4da9a3..2839e40 100644
    // Local (AF_UNIX) peer identity options: Darwin SOL_LOCAL (0) LOCAL_PEERCRED (1),
    // LOCAL_PEERPID (2), LOCAL_PEEREPID (3), LOCAL_PEERTOKEN (6). Exclude emulated
    // AF_ROUTE and lo_convert loopback sockets, which share AF_UNIX on the host.
-@@ -4430,6 +4565,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4430,6 +4577,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
    // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
    // such as libuv use it to decide how those descriptors carry stdio.
    const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
@@ -981,7 +1029,17 @@ index b4da9a3..2839e40 100644
    const bool route_type = type_query && net_route_fd(fd);
    // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
    // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0; SwiftNIO
-@@ -4509,6 +4658,40 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+@@ -4448,6 +4609,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+     if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+     if (setsockopt(fd, SOL_SOCKET, lopt, &value, sizeof value) < 0)
+       return Sys::fail(d::err(errno));
++#ifdef IDROID_USERNET
++    if (lopt==SO_RCVBUF) usernet::divert_buffer(fd,value);
++#endif
+     return Sys::ok();
+   }
+   // Local sockets also have real send/receive deadlines, SO_ERROR, readable data, and SO_NOSIGPIPE.
+@@ -4509,6 +4673,40 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
      constexpr int kSoTrafficMgtBackground = 0x1105;
      constexpr int kSoDelegated = 0x1107;
      constexpr int kSoDelegatedUuid = 0x1108;
@@ -1022,7 +1080,17 @@ index b4da9a3..2839e40 100644
      constexpr int kSoNecpAttributes = 0x1109;
      constexpr int kSoNecpClientUuid = 0x1111;
      constexpr int kSoExtBkIdle = 0x1114;
-@@ -4937,6 +5120,9 @@ constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (
+@@ -4845,6 +5043,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
+     // Unknown here: refused (logged), so the caller sees it is not supported and can take
+     // another path. An option that only tunes the connection is listed above as advisory;
+     // one whose effect a caller relies on (a multicast membership) needs a real mapping.
++#ifdef IDROID_USERNET
++    usernet::refused_option(darwin_level,darwin_opt,get);
++#endif
+     ILOG(kMissing, "%ssockopt fd %d level %#x option %#x: refused", get ? "get" : "set", fd, darwin_level,
+          darwin_opt);
+     return Sys::fail(d::ENOPROTOOPT_);
+@@ -4937,6 +5138,9 @@ constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (
  // each open description owns its clients and flows. Its eventfd stays readable
  // as long as any client has an unread result.
  struct NecpClient {
@@ -1032,7 +1100,7 @@ index b4da9a3..2839e40 100644
    uint8_t id[16];
    bool read;
    bool offered;      // another process may claim it (necp_offer)
-@@ -4960,6 +5146,9 @@ struct NecpState {
+@@ -4960,6 +5164,9 @@ struct NecpState {
    NetworkRoute route;
    uint32_t generation = 1;
    uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
@@ -1042,7 +1110,7 @@ index b4da9a3..2839e40 100644
    NecpClient client[4096];
    NecpFlow flow[16384];
    std::span<NecpClient> clients() { return {client, nclients.load()}; }
-@@ -5273,6 +5462,9 @@ void refresh_route() {
+@@ -5273,6 +5480,9 @@ void refresh_route() {
    }
    // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
    const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
@@ -1052,7 +1120,7 @@ index b4da9a3..2839e40 100644
    uint32_t generation = 0;
    bool changed = false;
    for (auto& desc : g_necp) {
-@@ -5280,6 +5472,9 @@ void refresh_route() {
+@@ -5280,6 +5490,9 @@ void refresh_route() {
      shm::Hold hold(state.lock);
      necp_withdraw_claimed(state, desc.fds.front().number);
      bool different = state.route != route || state.dns_hash != dns_hash;
@@ -1062,7 +1130,7 @@ index b4da9a3..2839e40 100644
      changed |= different || (generation && generation != state.generation);
      generation = std::max(generation, state.generation + different);
    }
-@@ -5287,8 +5482,14 @@ void refresh_route() {
+@@ -5287,8 +5500,14 @@ void refresh_route() {
    for (auto& desc : g_necp) {
      auto& state = *desc.state;
      shm::Hold hold(state.lock);
@@ -1079,7 +1147,7 @@ index b4da9a3..2839e40 100644
      state.route = route;
      state.dns_hash = dns_hash;
      state.generation = generation;
-@@ -5407,9 +5608,35 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5407,9 +5626,35 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    };
    auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
    // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
@@ -1118,7 +1186,7 @@ index b4da9a3..2839e40 100644
    if (to.loopback) {          // whatever Android's network does
      put32(5, 1);                        // INTERFACE_INDEX: lo0
      const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
-@@ -5429,7 +5656,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
+@@ -5429,7 +5674,8 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
    }
    return n;
  }
@@ -1128,7 +1196,7 @@ index b4da9a3..2839e40 100644
  
  // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
  // unique id. 0: none. A value shorter than the id is not one, as in XNU.
-@@ -5493,6 +5721,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
+@@ -5493,6 +5739,9 @@ Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
    start_route_watch();  // subscribe before sampling
    refresh_route();
    shm::Hold hold(state.lock);
@@ -1138,7 +1206,7 @@ index b4da9a3..2839e40 100644
    state.client[state.nclients] = client;
    ++state.nclients;
    for (const auto& f : flows)
-@@ -5568,6 +5799,15 @@ Sys necp_action(const uint64_t* a) {
+@@ -5568,6 +5817,15 @@ Sys necp_action(const uint64_t* a) {
        uint32_t ftype = cp ? 3u : state.route.functional_type();
        iface = {"en0", kInterfaceIndex, state.generation, ftype, 0, flags, 1500};
      }
@@ -1154,7 +1222,7 @@ index b4da9a3..2839e40 100644
      else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
      else return Sys::fail(d::ENOENT_);
      if (!copy_out(buf_addr, &iface, sizeof iface) ||
-@@ -5604,6 +5844,9 @@ Sys necp_action(const uint64_t* a) {
+@@ -5604,6 +5862,9 @@ Sys necp_action(const uint64_t* a) {
      case 1: {  // ADD
        if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
        NecpClient c{};
@@ -1164,7 +1232,7 @@ index b4da9a3..2839e40 100644
        if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
        c.id[9] &= ~1;
        c.nparams = static_cast<uint16_t>(size);
-@@ -6003,8 +6246,9 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
+@@ -6003,8 +6264,9 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
    return -1;
  }
  
@@ -1176,7 +1244,7 @@ index b4da9a3..2839e40 100644
    sockaddr_un local{}, peer{};
    socklen_t len = sizeof local, n = sizeof peer;
    return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-@@ -6014,6 +6258,10 @@ bool net_route_fd(int fd) {
+@@ -6014,6 +6276,10 @@ bool net_route_fd(int fd) {
           !memcmp(&local, &peer, len);
  }
  
@@ -1187,7 +1255,7 @@ index b4da9a3..2839e40 100644
  // write and writev are sends too. Keep the whole vector in one datagram and
  // leave the descriptor's blocking mode alone for reads and other holders.
  Sys net_dgram_write(int fd, iovec* iov, int count) {
-@@ -6080,6 +6328,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
+@@ -6080,6 +6346,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
  }
  
  bool net_is_internal_fd(int fd) {
@@ -1197,7 +1265,7 @@ index b4da9a3..2839e40 100644
    if (fd < 0) return false;
    {
      std::lock_guard<std::mutex> lock(g_necp_lock);
-@@ -6106,13 +6357,18 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
+@@ -6106,13 +6375,18 @@ uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(
  
  void net_fd_received(int fd) {
    set_inert_ctl(fd, false);
@@ -1217,7 +1285,7 @@ index b4da9a3..2839e40 100644
    bluetooth::audio::closed(fd);
    set_inert_ctl(fd, false);
    clear_local_dgram(fd);
-@@ -6140,6 +6396,24 @@ void necp_duplicated(int from, int to, bool clofork, bool fileport) {
+@@ -6140,6 +6414,24 @@ void necp_duplicated(int from, int to, bool clofork, bool fileport) {
    clear_local_dgram(to);
    set_tcp_unconnected(to, is_tcp_unconnected_bit(from));
    meta_duplicate(from, to);
@@ -1242,7 +1310,7 @@ index b4da9a3..2839e40 100644
    if (!g_has_necp || from == to) return;
    std::lock_guard<std::mutex> lock(g_necp_lock);
    if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
-@@ -6506,13 +6780,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6506,13 +6798,37 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        Address addr;
        int e = addr.read(a[1], a[2], n == B_bind);
        uint8_t fam = 0;
@@ -1283,7 +1351,7 @@ index b4da9a3..2839e40 100644
          *out = Sys::ok();  // PF_SYSTEM control socket
        } else if (e) *out = Sys::fail(e);
        else {
-@@ -6525,6 +6823,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6525,6 +6841,31 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
@@ -1315,7 +1383,7 @@ index b4da9a3..2839e40 100644
        bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
        uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
        if (!recv || dst) {
-@@ -6536,6 +6859,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6536,6 +6877,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        }
        Address addr;
        ssize_t r;
@@ -1335,18 +1403,19 @@ index b4da9a3..2839e40 100644
        if (recv) {
          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
            if (!is_icmp_v4_fd(fd)) {
-@@ -6620,6 +6956,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6620,6 +6974,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          }
          if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
        }
 +#ifdef IDROID_USERNET
++      if (recv && r>0) usernet::divert_read(fd,size_t(r),message_flags(a[3])&MSG_PEEK,false);
 +      if (recv && r>=0 && dst && !addr.len && usernet::datagram_peer(fd,&addr.storage))
 +        addr.len=addr.storage.ss_family==AF_INET?16:28;
 +#endif
        if (r >= 0 && dst && !addr.write_guest(dst, len)) {
          *out = Sys::fail(d::EFAULT_);
          return true;
-@@ -6628,23 +6968,43 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6628,23 +6987,43 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
        return true;
      }
      case B_sendto: case B_sendto_nocancel: {
@@ -1397,7 +1466,7 @@ index b4da9a3..2839e40 100644
        if (!e && is_icmp_v4_fd(fd)) {
          if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
          std::vector<uint8_t> flat(a[2]);
-@@ -6654,7 +7014,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6654,7 +7033,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
            sr = icmp_send_packet(fd, flat.data(), flat.size(), sflags,
@@ -1406,7 +1475,7 @@ index b4da9a3..2839e40 100644
          }
          *out = host(sr);
          return true;
-@@ -6667,14 +7027,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6667,14 +7046,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          uint8_t hdr8[8];
          if (copy_in(hdr8, a[1], sizeof hdr8)) {
            icmp6_note_send(fd, hdr8, sizeof hdr8,
@@ -1423,7 +1492,7 @@ index b4da9a3..2839e40 100644
          iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
          ssize_t mdns_r = -1;
          int mdns_e = 0;
-@@ -6706,8 +7066,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6706,8 +7085,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                             SYS_sendmsg, fd, reinterpret_cast<long>(&msg), send_mode.host_flags))
                       : sendmsg(fd, &msg, send_mode.host_flags);
          }
@@ -1434,7 +1503,7 @@ index b4da9a3..2839e40 100644
          return pthread_cancel::use_cancel_syscall()
                     ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
                           SYS_sendto, fd, static_cast<long>(a[1]), static_cast<long>(a[2]),
-@@ -6720,11 +7080,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6720,11 +7099,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
          {
            threads::BlockingGuard bg(send_mode.may_block);
            r = send();
@@ -1448,7 +1517,7 @@ index b4da9a3..2839e40 100644
        return true;
      }
      case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
-@@ -6784,6 +7144,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
+@@ -6784,6 +7163,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
      case B_getsockopt: case B_setsockopt:
        *out = socket_option(fd, a, n == B_getsockopt);
        return true;
@@ -1877,17 +1946,33 @@ index 0000000..2776a41
 +}
 diff --git a/kernel/usernet/control.h b/kernel/usernet/control.h
 new file mode 100644
-index 0000000..296f0e6
+index 0000000..3fb8fba
 --- /dev/null
 +++ b/kernel/usernet/control.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,60 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Darwin sockaddr_ctl (sys/kern_control.h). Reserve one available
 +// guest tunnel without exposing an interface until connect succeeds.
 +#include <cerrno>
++#include <sys/socket.h>
++#include <memory>
 +#include <cstdint>
 +namespace usernet {
++// Kernel controls expose complete records. Never advertise a truncated
++// datagram as complete, even when the host returns both flags.
++inline int record_flags(int flags) {
++  return flags&MSG_TRUNC ? flags&~MSG_EOR : flags|MSG_EOR;
++}
++// SO_NREAD on a datagram socket counts only the next packet. Linux may
++// aggregate queued bytes on a SEQPACKET fd. Do not consume the packet.
++inline int first_record_size(int fd,int available) {
++  if (available<=0) return available;
++  size_t limit=available>65601?65601:size_t(available);
++  auto bytes=std::make_unique_for_overwrite<unsigned char[]>(limit);
++  ssize_t got=recv(fd,bytes.get(),limit,MSG_PEEK|MSG_DONTWAIT);
++  return got>=0?int(got):available;
++}
 +// A fileport/SCM_RIGHTS transfer preserves the socket, not its pid/fd.
 +// A zero cookie is never a usable identity, even on the original fd.
 +struct ControlIdentity {
@@ -1927,10 +2012,10 @@ index 0000000..296f0e6
 +}
 diff --git a/kernel/usernet/divert.h b/kernel/usernet/divert.h
 new file mode 100644
-index 0000000..b5e1080
+index 0000000..c8d1c86
 --- /dev/null
 +++ b/kernel/usernet/divert.h
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,241 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Darwin wire constants and field layouts: XNU bsd/netinet/flow_divert_proto.h,
@@ -2032,7 +2117,7 @@ index 0000000..b5e1080
 +    return p;
 +  }
 +  // Process one atomic datagram. Commit state only after validating every TLV.
-+  bool input(Bytes p) {
++  bool input(Bytes p,uint32_t current_unit=0) {
 +    if (p.size()<8 || p.size()>65600 || be32(p.subspan(4))!=id_ ||
 +        state_==State::idle || state_==State::closed) return false;
 +    auto op=p[0];
@@ -2084,9 +2169,9 @@ index 0000000..b5e1080
 +        } else if (tag==31) app=v;
 +        else if (n!=4) return false;
 +        else if (tag==10) {
-+          // A nonzero unit requests migration to another provider group.
-+          // With a single group, never silently ignore a transfer request.
-+          if (be32(v)!=0) return false;
++          // An explicit reference to our own group requires no transfer.
++          // Do not route a flow into a different provider without migration.
++          if (be32(v) && be32(v)!=current_unit) return false;
 +        } else {
 +          // Interface index is native arm64, unlike the control unit.
 +          index=uint32_t(v[0])|uint32_t(v[1])<<8|uint32_t(v[2])<<16|uint32_t(v[3])<<24;
@@ -2132,6 +2217,7 @@ index 0000000..b5e1080
 +    if (state_!=State::open) return {};
 +    Packet p=header(2,id_);
 +    number(p,9,capacity);
++    if (!local_.empty()) attr(p,11,local_);
 +    return p;
 +  }
 +  Packet take(Packet& notice) {
@@ -2810,10 +2896,10 @@ index 0000000..c544507
 +}
 diff --git a/kernel/usernet/relay.h b/kernel/usernet/relay.h
 new file mode 100644
-index 0000000..b61e6a0
+index 0000000..92f1eea
 --- /dev/null
 +++ b/kernel/usernet/relay.h
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,380 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "routes.h"
@@ -2876,13 +2962,69 @@ index 0000000..b61e6a0
 +  GroupRecord last_control{};
 +  void (*trace)(void*,const GroupRecord&,bool)=nullptr;
 +  void *trace_context=nullptr;
-+  uint32_t next=0;
++  uint32_t next=0,provider_unit=0;
++  using FlowEvent=void(*)(void*,const char*,uint32_t,unsigned,unsigned);
++  FlowEvent on_flow=nullptr;
++  void event(const char *stage,uint32_t id,unsigned op,unsigned error) {
++    if (on_flow) on_flow(trace_context,stage,id,op,error);
++  }
 +  static int output(void *arg,const uint8_t *p,size_t n) {
 +    int fd=static_cast<Relay*>(arg)->tunnel;
 +    return send(fd,p,n,MSG_NOSIGNAL|MSG_DONTWAIT)==ssize_t(n)?0:-1;
 +  }
++  // XNU flow_divert_send_packet queues whole records on ENOBUFS.
++  // Preserve order across flows, with a per-provider memory limit.
++  std::deque<Packet> backlog;
++  size_t queued_bytes=0;
++  static constexpr size_t queue_limit=1024*1024;
++  static bool transient(int err) {
++    return err==EAGAIN || err==EWOULDBLOCK || err==ENOBUFS || err==EINTR;
++  }
++  int transmit(const Packet& p) {
++    auto n=send(provider,p.data(),p.size(),MSG_NOSIGNAL|MSG_DONTWAIT);
++    return n<0?errno:(size_t(n)==p.size()?0:EIO);
++  }
 +  bool forward(const Packet& p) {
-+    return !p.empty() && send(provider,p.data(),p.size(),MSG_NOSIGNAL|MSG_DONTWAIT)==ssize_t(p.size());
++    if (p.size()<8) {errno=EINVAL;return false;}
++    if (backlog.empty()) {
++      int err=transmit(p);
++      if (!err) return true;
++      if (!transient(err)) {errno=err;return false;}
++    }
++    if (backlog.size()>=512 || p.size()>queue_limit-queued_bytes) {
++      errno=ENOBUFS;return false;
++    }
++    backlog.push_back(p);
++    queued_bytes+=p.size();
++    return true;
++  }
++  void flush_provider() {
++    for (int n=0;n<64 && !backlog.empty();++n) {
++      const auto& p=backlog.front();
++      auto id=be32(Bytes(p).subspan(4));
++      bool stale=false;
++      if (p[0]==1) {
++        auto i=pipes.find(id);
++        stale=i==pipes.end() || i->second->flow.state()!=DivertFlow::State::opening;
++        if (!stale) {
++          auto& pipe=*i->second;
++          pollfd check{pipe.fd,0,0};
++          stale=(pipe.completion.deadline && millis()>=pipe.completion.deadline) ||
++                (poll(&check,1,0)>0 && (check.revents&(POLLHUP|POLLERR|POLLNVAL)));
++        }
++      }
++      if (!stale) {
++        int err=transmit(p);
++        if (transient(err)) break;
++        if (err) {
++          event("flush_failed",id,p[0],err);
++          stop(true);return;
++        }
++        if (p[0]==1) event("sent",id,1,0);
++      }
++      queued_bytes-=p.size();
++      backlog.pop_front();
++    }
 +  }
 +  bool advance_datagram(Pipe& p) {
 +    if (!p.record_pending && p.flow.queued()) {
@@ -2953,6 +3095,14 @@ index 0000000..b61e6a0
 +      if (p.flow.state()==DivertFlow::State::closed) {p.report(ECONNREFUSED);return false;}
 +      if (!forward(p.flow.acknowledge()) || !p.report(0)) return false;
 +    }
++    // Hold application data in its socket while the provider is congested.
++    if (queued_bytes>queue_limit/2 || backlog.size()>256) {
++      pollfd check{p.fd,0,0};
++      if (poll(&check,1,0)>0 && (check.revents&(POLLHUP|POLLERR|POLLNVAL))) {
++        forward(p.flow.finish(0));return false;
++      }
++      return true;
++    }
 +    if (p.flow.datagram()) return advance_datagram(p);
 +    if (p.pending.empty()) p.pending=p.flow.take(p.notice);
 +    if (!p.pending.empty()) {
@@ -3002,7 +3152,7 @@ index 0000000..b61e6a0
 +      if (bool(i->second->tcp || i->second->udp)!=proxy) {i->second->report(ENETDOWN);i=pipes.erase(i);}
 +      else ++i;
 +    }
-+    if (proxy) {provider=-1;group=Group{};}
++    if (proxy) {provider=-1;group=Group{};backlog.clear();queued_bytes=0;}
 +    else if (had_tunnel && !link_select(this)) link_stop();
 +  }
 +  // Control fds borrowed. The owner must call stop before closing them.
@@ -3012,9 +3162,10 @@ index 0000000..b61e6a0
 +    if (!link_start(ip4,ip6,mtu,output,this)) return true;
 +    tunnel=-1;return false;
 +  }
-+  bool attach_provider(int fd) {
++  void observe_flow(FlowEvent callback) {on_flow=callback;}
++  bool attach_provider(int fd,uint32_t unit=0) {
 +    if (fd<0 || provider>=0) return false;
-+    provider=fd;return true;
++    provider_unit=unit;provider=fd;return true;
 +  }
 +  // Takes ownership of the socket only on success.
 +  int open(int fd,Bytes sa,bool proxy,bool udp=false,const Origin *origin=nullptr,
@@ -3037,7 +3188,10 @@ index 0000000..b61e6a0
 +      attr(request,25,{reinterpret_cast<const uint8_t*>(origin->ident),strlen(origin->ident)});
 +      attr(request,24,origin->cdhash);
 +      attr(request,32,{reinterpret_cast<const uint8_t*>(origin->audit),sizeof origin->audit});
-+      if (!forward(request)) return EIO;
++      if (!forward(request)) {
++        int err=errno;event("send_failed",next,1,err);return err;
++      }
++      event(backlog.empty()?"sent":"queued",next,1,0);
 +    } else if (udp) {
 +      p->udp=dgram_open(fd,dst->address.data(),unsigned(dst->address.size()),dst->port,mtu_,binding);
 +      if (!p->udp) return errno;
@@ -3100,15 +3254,25 @@ index 0000000..b61e6a0
 +        }
 +        auto i=pipes.find(be32(packet.subspan(4)));
 +        if (i==pipes.end() || i->second->tcp || i->second->udp) continue;
-+        if (!i->second->flow.input(packet)) {
++        auto& flow=i->second->flow;
++        bool accepted=flow.input(packet,provider_unit);
++        if (packet[0]==2 || !accepted || (packet[0]==4 && !i->second->ready))
++          event(accepted?"received":"malformed",i->first,packet[0],accepted?flow.error():EPROTO);
++        if (!accepted) {
 +          i->second->report(EPROTO);
 +          pipes.erase(i);
 +        }
 +      }
 +    }
 +    if (tunnel>=0) link_tick();
++    if (!backlog.empty()) flush_provider();
 +    for (auto i=pipes.begin();i!=pipes.end();) {
-+      if (!advance(*i->second)) i=pipes.erase(i);
++      if (!advance(*i->second)) {
++        auto& p=*i->second;
++        if (!p.tcp && !p.udp && p.flow.state()==DivertFlow::State::opening)
++          event("no_reply",i->first,1,p.completion.deadline && millis()>=p.completion.deadline?ETIMEDOUT:ECANCELED);
++        i=pipes.erase(i);
++      }
 +      else ++i;
 +    }
 +  }
@@ -3118,10 +3282,10 @@ index 0000000..b61e6a0
 +}
 diff --git a/kernel/usernet/routes.h b/kernel/usernet/routes.h
 new file mode 100644
-index 0000000..00de76d
+index 0000000..e3f5045
 --- /dev/null
 +++ b/kernel/usernet/routes.h
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,183 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// Darwin arm64 rt_msghdr and sockaddr_dl: XNU bsd/net/{route,if_dl}.h.
@@ -3186,6 +3350,31 @@ index 0000000..00de76d
 +    if (r.gateway) {
 +      gw[0]=16;gw[1]=2;memcpy(gw+4,&r.gateway,4);
 +    } else memcpy(gw,ifp,dl);
++  }
++  // Resolve an unscoped IPv4 GET against the same en0 default as NET_RT_DUMP.
++  // A reply is a route record, never an echo of the caller's empty IFP.
++  static bool ethernet_get(Packet& packet,uint32_t address,uint32_t gateway) {
++    Bytes b(packet);
++    if (!address || b.size()<108 || b[2]!=5 || b[3]!=4 || !(b[12]&1) ||
++        b[0]+256u*b[1]!=b.size() || b[92]!=16 || b[93]!=2 ||
++        b[5] || (b[4] && b[4]!=4) || b[96]==127 || b[96]>=224) return false;
++    Route def{};
++    def.bytes=4;
++    def.gateway=gateway;
++    def.attributes=0x800u | (gateway?2u:0u);
++    Packet reply;
++    emit(reply,def,"en0",1500,1,0,b.subspan(20,4),4);
++    // AF_LINK records use IFT_ETHER. Include the selected IPv4 source.
++    if (!gateway) reply[108+4]=6;
++    reply[reply.size()-12+4]=6;
++    auto pos=reply.size();
++    reply.resize(pos+16);
++    reply[0]=uint8_t(reply.size());
++    reply[12]|=0x20;
++    reply[pos]=16;reply[pos+1]=2;
++    memcpy(reply.data()+pos+4,&address,4);
++    packet.swap(reply);
++    return true;
 +  }
 +  bool get(Packet& packet,const char *name,uint32_t mtu) const {
 +    Bytes b(packet);
@@ -3282,10 +3471,10 @@ index 0000000..00de76d
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..e0c19fd
+index 0000000..13e0507
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1293 @@
+@@ -0,0 +1,1363 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -3349,6 +3538,7 @@ index 0000000..e0c19fd
 +  pid_t owner=0;
 +  bool usable=false;
 +  uint32_t generation=0,unit=0;
++  int receive_hint=0;
 +  Job pending[32]{};
 +};
 +// Slot is independent of the Darwin unit number. Interface indexes are
@@ -3362,13 +3552,14 @@ index 0000000..e0c19fd
 +  uint32_t revision=0;
 +  uint32_t lookups=0,writes=0,accepted=0;
 +};
-+enum class Event { route_input,policy_error,flags,reference,release,attach,group,rejected,close,link,route,policy,select,ioctl,connect,relay,total };
++enum class Event { route_input,policy_error,flags,reference,release,attach,group,rejected,close,link,route,policy,select,ioctl,connect,relay,delivery,option,total };
 +// Separate from the policy lock: tracing must never acquire state->lock.
 +struct History {
 +  shm::Lock lock;
 +  static constexpr unsigned capacity=160;
 +  struct Limit {uint64_t second=0;unsigned count=0,skipped=0;};
 +  Limit limits[unsigned(Event::total)]{};
++  char first_send[256]{},first_read[256]{},first_reply[256]{},first_failure[256]{};
 +  char first_snapshot[256]{},first_policy[256]{},first_write[256]{},first_rejection[256]{},first_down[256]{},first_route[256]{};
 +  char lines[capacity][256]{};
 +  uint64_t next=0;
@@ -3409,6 +3600,14 @@ index 0000000..e0c19fd
 +             (unsigned long long)h.next,(long long)ts.tv_sec*1000+ts.tv_nsec/1000000,
 +             int(proc::self_pid()),limit.skipped,msg);
 +    limit.skipped=0;
++    if (kind==Event::relay && !strncmp(msg,"flow stage=",11)) {
++      auto dst=!strncmp(msg+11,"sent ",5)?h.first_send:
++               !strncmp(msg+11,"received ",9)?h.first_reply:
++               !strncmp(msg+11,"queued ",7)?nullptr:h.first_failure;
++      if (dst && !dst[0]) memcpy(dst,line,sizeof line);
++    }
++    if (kind==Event::delivery && !h.first_read[0] && !strncmp(msg,"flow stage=read ",16))
++      memcpy(h.first_read,line,sizeof line);
 +    if (kind==Event::rejected && !h.first_rejection[0])
 +      memcpy(h.first_rejection,line,sizeof line);
 +    if (kind==Event::flags && !h.first_down[0] && strstr(msg,"request=down errno=0"))
@@ -3431,6 +3630,7 @@ index 0000000..e0c19fd
 +  int peer;
 +  uint32_t generation;
 +  unsigned slot;
++  uint32_t unit=0;
 +};
 +struct WorkerFD:std::atomic<int> {
 +  WorkerFD():std::atomic<int>(-1){}
@@ -3490,7 +3690,7 @@ index 0000000..e0c19fd
 +}
 +void clear_locked(unsigned slot) {
 +  auto& c=control(slot);
-+  c.owner=0;c.usable=false;c.identity={};c.startup={};
++  c.owner=0;c.usable=false;c.receive_hint=0;c.identity={};c.startup={};
 +  if (slot<max_tunnels) {
 +    auto& t=state->tunnels[slot];
 +    t.routes={};
@@ -3602,18 +3802,26 @@ index 0000000..e0c19fd
 +  });
 +  uint32_t revision=0;
 +  unsigned failures=0;
++  int applied_hint=0;
 +  auto *t=w->proxy?nullptr:&state->tunnels[w->slot];
-+  bool ready=w->proxy && r->attach_provider(w->peer);
++  if (w->proxy) r->observe_flow([](void *arg,const char *stage,uint32_t id,unsigned op,unsigned error) {
++    auto *ctx=static_cast<Worker*>(arg);
++    trace(Event::relay,"flow stage=%s unit=%u gen=%u id=%u op=%u error=%u",
++          stage,ctx->unit,ctx->generation,id,op,error);
++  });
++  bool ready=w->proxy && r->attach_provider(w->peer,w->unit);
 +  for (;;) {
 +    Job job{};
 +    Interface cfg;
 +    uint32_t current=0;
++    int hint=0;
 +    bool exiting;
 +    {
 +      shm::Hold guard(state->lock);
 +      auto& c=control(w->slot);
 +      if (c.generation!=w->generation) break;
 +      exiting=c.owner!=getpid();
++      hint=c.receive_hint;
 +      if (!exiting && w->proxy && abandoned_locked(c)) {
 +        c.usable=false;
 +        ++state->epoch;
@@ -3622,6 +3830,20 @@ index 0000000..e0c19fd
 +      }
 +      if (t) {cfg=t->config;current=t->revision;}
 +      for (auto& j:c.pending) if (j.key) {job=j;j={};break;}
++    }
++    // AF_UNIX queues are charged to the sending side. Propagate the
++    // provider's requested receive capacity to the owner of the peer fd.
++    if (w->proxy && !exiting && hint>applied_hint) {
++      applied_hint=hint;
++      int actual=0;
++      socklen_t len=sizeof actual;
++      int rc=getsockopt(w->peer,SOL_SOCKET,SO_SNDBUF,&actual,&len);
++      if (!rc && actual<hint) {
++        rc=setsockopt(w->peer,SOL_SOCKET,SO_SNDBUF,&hint,sizeof hint);
++        if (!rc) rc=getsockopt(w->peer,SOL_SOCKET,SO_SNDBUF,&actual,&len);
++      }
++      trace(Event::delivery,"flow stage=buffer unit=%u gen=%u requested=%d actual=%d error=%d",
++            w->unit,w->generation,hint,actual,rc?errno:0);
 +    }
 +    if (!w->proxy && current!=revision && !exiting) {
 +      Hold stack(stack_lock);
@@ -3662,6 +3884,7 @@ index 0000000..e0c19fd
 +    if (job.key) {
 +      int fd=receive_private(job.key);
 +      if (fd<0) {
++        trace(Event::relay,"flow stage=import_failed unit=%u gen=%u",w->unit,w->generation);
 +        if (job.cookie) complete(job.cookie,ENETDOWN);
 +        if (exiting) break;
 +        continue;
@@ -3735,6 +3958,9 @@ index 0000000..e0c19fd
 +  if (h.first_write[0]) {result+="first_tunnel_write ";result+=h.first_write;result+='\n';}
 +  if (h.first_down[0]) {result+="first_down ";result+=h.first_down;result+='\n';}
 +  if (h.first_route[0]) {result+="first_route ";result+=h.first_route;result+='\n';}
++  for (const auto* stage:{h.first_send,h.first_read,h.first_reply,h.first_failure}) {
++    if (stage[0]) {result+="first_flow ";result+=stage;result+='\n';}
++  }
 +  for (auto i=h.next>History::capacity?h.next-History::capacity:0;i<h.next;++i) {
 +    result+=h.lines[i%History::capacity];result+='\n';
 +  }
@@ -3892,7 +4118,7 @@ index 0000000..e0c19fd
 +  c.identity.cookie=cookie;
 +  c.usable=false;c.owner=getpid();c.unit=unit;++c.generation;
 +  workers[slot]=handle;
-+  auto *w=new Worker{proxy,handle,c.generation,slot};
++  auto *w=new Worker{proxy,handle,c.generation,slot,unit};
 +  pthread_t thread;
 +  int err=create_host_thread(&thread,nullptr,run,w);
 +  if (err) {delete w;close(handle);workers[slot]=-1;clear_locked(slot);return err;}
@@ -4087,10 +4313,40 @@ index 0000000..e0c19fd
 +    return;
 +  }
 +}
++// Avoid probing ordinary reads in processes without imported controls.
++static std::atomic<bool> imported{false};
++bool divert_read(int fd,size_t bytes,bool peek,bool truncated,bool recvmsg_call) {
++  if (!recvmsg_call && !imported.load(std::memory_order_relaxed)) return false;
++  if (!bytes || !state || !state->active.load()) return false;
++  auto cookie=socket_id(fd);
++  if (!cookie) return false;
++  shm::Hold guard(state->lock);
++  for (auto& c:state->proxies) if (c.owner && c.identity.matches(cookie)) {
++    trace(Event::delivery,"flow stage=%s unit=%u gen=%u bytes=%zu truncated=%d recvmsg=%d",
++          peek?"peek":"read",c.unit,c.generation,bytes,truncated,recvmsg_call);
++    return true;
++  }
++  return false;
++}
++void divert_buffer(int fd,int value) {
++  if (value<=0 || !state || !state->active.load()) return;
++  auto cookie=socket_id(fd);
++  if (!cookie) return;
++  shm::Hold guard(state->lock);
++  for (auto& c:state->proxies) if (c.owner && c.identity.matches(cookie)) {
++    c.receive_hint=std::min(value,2*1024*1024);
++    return;
++  }
++}
++void refused_option(int level,int opt,bool get) {
++  if (state && state->active.load())
++    trace(Event::option,"sockopt get=%d level=%x option=%x refused",get,unsigned(level),unsigned(opt));
++}
 +void received_control(int fd) {
 +  if (!state || !state->active.load()) return;
 +  shm::Hold guard(state->lock);
 +  reference_locked(fd,fd,"import");
++  if (unsigned(fd)<watched.size() && watched.test(fd)) imported.store(true,std::memory_order_relaxed);
 +}
 +void duplicated(int from,int to) {
 +  if (!state || !state->active.load() || from==to) return;
@@ -4489,7 +4745,10 @@ index 0000000..e0c19fd
 +  }
 +  if (!error) {
 +    j.key=fileport::keep(pair[1]);
-+    if (!j.key) error=errno?errno:EIO;
++    if (!j.key) {
++      error=errno?errno:EIO;
++      trace(Event::relay,"flow stage=keep_failed proxy=%d error=%d",proxy,error);
++    }
 +  }
 +  {
 +    Hold lock(trap::g_open_lock);
@@ -4581,10 +4840,10 @@ index 0000000..e0c19fd
 +}
 diff --git a/kernel/usernet/runtime.h b/kernel/usernet/runtime.h
 new file mode 100644
-index 0000000..649854d
+index 0000000..62d4305
 --- /dev/null
 +++ b/kernel/usernet/runtime.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,57 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <cstddef>
@@ -4628,6 +4887,9 @@ index 0000000..649854d
 +int bind_tunnel(int fd,uint32_t unit);
 +int attach(int fd,int peer,uint32_t type,uint32_t unit);
 +void received_control(int fd);
++bool divert_read(int fd,size_t bytes,bool peek,bool truncated,bool recvmsg_call=false);
++void divert_buffer(int fd,int value);
++void refused_option(int level,int opt,bool get);
 +void duplicated(int from,int to);
 +void closed(int fd);
 +bool internal(int fd);
@@ -5642,10 +5904,10 @@ index 0000000..07a2cd3
 +}
 diff --git a/tests/host/userasync.h b/tests/host/userasync.h
 new file mode 100644
-index 0000000..a29f5e9
+index 0000000..d819532
 --- /dev/null
 +++ b/tests/host/userasync.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,93 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <fcntl.h>
@@ -5695,7 +5957,8 @@ index 0000000..a29f5e9
 +#endif
 +      assert(!rec.matches(other));
 +      assert((p.revents&POLLOUT) && rec.status==0);
-+      assert(recv(ctl,buf,sizeof buf,MSG_DONTWAIT)==17 && buf[0]==2);
++      assert(recv(ctl,buf,sizeof buf,MSG_DONTWAIT)==38 && buf[0]==2);
++      assert(buf[17]==11 && be32(Bytes(buf+18,4))==16 && !memcmp(buf+22,rec.local,16));
 +      // Completion bytes must not appear at either application boundary.
 +      assert(recv(alias,buf,sizeof buf,MSG_DONTWAIT)<0 && errno==EAGAIN);
 +      assert(recv(ctl,buf,sizeof buf,MSG_DONTWAIT)<0 && errno==EAGAIN);
@@ -5740,14 +6003,15 @@ index 0000000..a29f5e9
 +}
 diff --git a/tests/host/usercontrol.cpp b/tests/host/usercontrol.cpp
 new file mode 100644
-index 0000000..09c4567
+index 0000000..db93301
 --- /dev/null
 +++ b/tests/host/usercontrol.cpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,130 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "control.h"
 +#include "udp_endpoint.h"
 +#include <cassert>
++#include <unistd.h>
 +#include <initializer_list>
 +#include <cstdio>
 +using namespace usernet;
@@ -5796,7 +6060,29 @@ index 0000000..09c4567
 +  for (int fd:{ctl[0],ctl[1],carrier[0],carrier[1]}) close(fd);
 +}
 +#endif
++static void control_records() {
++  int pair[2];
++#ifdef __linux__
++  assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair));
++#else
++  assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,pair));
++#endif
++  assert(send(pair[0],"first",5,0)==5 && send(pair[0],"second",6,0)==6);
++  assert(first_record_size(pair[1],11)==5 && first_record_size(pair[1],11)==5);
++  char data[8]{};
++  iovec v{data,sizeof data};
++  msghdr msg{};
++  msg.msg_iov=&v;msg.msg_iovlen=1;
++  assert(recvmsg(pair[1],&msg,MSG_DONTWAIT)==5 && !memcmp(data,"first",5));
++  assert(record_flags(msg.msg_flags)&MSG_EOR);
++  v.iov_len=2;
++  assert(recvmsg(pair[1],&msg,MSG_DONTWAIT)==2 && (msg.msg_flags&MSG_TRUNC));
++  assert(!(record_flags(msg.msg_flags|MSG_EOR)&MSG_EOR));
++  close(pair[0]);close(pair[1]);
++  puts("control: first packet size, non-consuming peek, complete and truncated records OK");
++}
 +int main() {
++  control_records();
 +  assert(!ControlIdentity{}.matches(0));
 +  ControlIdentity id{42};
 +  assert(id.matches(42) && !id.matches(0) && !id.matches(43));
@@ -5853,10 +6139,10 @@ index 0000000..09c4567
 +}
 diff --git a/tests/host/userdivert.cpp b/tests/host/userdivert.cpp
 new file mode 100644
-index 0000000..6e70426
+index 0000000..cea626e
 --- /dev/null
 +++ b/tests/host/userdivert.cpp
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,58 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "divert.h"
 +#include <cassert>
@@ -5895,6 +6181,12 @@ index 0000000..6e70426
 +  auto invalid=full;
 +  invalid.back()=2;
 +  assert(!rich.input(invalid) && rich.local_endpoint().empty());
++  DivertFlow same(0x12345678);
++  same.start(addr);
++  assert(!same.input(invalid,5) && same.input(invalid,2));
++  auto ack=same.acknowledge();
++  assert(ack.size()==38 && ack[17]==11 && be32(Bytes(ack).subspan(18))==16 &&
++         std::equal(ack.begin()+22,ack.end(),addr));
 +  invalid=full;attr(invalid,11,addr);
 +  assert(!rich.input(invalid));
 +  invalid=full;number(invalid,32,1);
@@ -6581,10 +6873,10 @@ index 0000000..6aa229c
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..5329789
+index 0000000..bc55db4
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,274 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include <cassert>
@@ -6645,6 +6937,70 @@ index 0000000..5329789
 +  }
 +  printf("two utuns IPv%d: concurrent TCP + UDP on overlapping destinations, independent teardown OK\n",ipv6?6:4);
 +}
++// Force backpressure on the real local datagram transport. Neither a
++// cancelled nor an expired CONNECT may surface when the provider drains.
++static void pressure(const Origin& origin,const Packet& init) {
++  int c[2];
++#ifdef __linux__
++  assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,c));
++#else
++  assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,c));
++#endif
++  Relay relay;
++  assert(relay.attach_provider(c[0],7));
++  assert(write(c[1],init.data(),init.size())==ssize_t(init.size()));
++  relay.pump();assert(relay.provider_ready());
++  auto fill=[&](){
++    unsigned n=0;
++    while (send(c[0],"x",1,MSG_DONTWAIT)==1) assert(++n<1000000);
++    assert(n && (errno==EAGAIN || errno==ENOBUFS));return n;
++  };
++  uint8_t buf[512];
++  auto drain=[&](unsigned n){
++    while(n--) assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)==1 && buf[0]=='x');
++  };
++  auto n=fill();
++  int app[3][2];
++  int expired[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,expired));
++  Packet dst={16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0};
++  for (int i=0;i<3;++i) {
++    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,app[i]));
++    dst[7]=uint8_t(i+1);
++    int e=relay.open(app[i][1],dst,true,false,&origin);
++    if (e) fprintf(stderr,"blocked CONNECT returned %d\n",e);
++    assert(!e);
++  }
++  Completion timeout{42,millis(),0,[](uint64_t k,int e){assert(k==42 && e==ETIMEDOUT);}};
++  assert(!relay.open(expired[1],dst,true,false,&origin,timeout));
++  close(app[1][0]);
++  relay.pump();assert(relay.count()==2);
++  int status=0;
++  assert(recv(expired[0],&status,4,MSG_DONTWAIT)==4 && status==ETIMEDOUT);
++  close(expired[0]);
++  drain(n);relay.pump();
++  for(int i:{0,2}) {
++    assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)>30 && buf[0]==1 && buf[29]==i+1);
++    auto res=header(2,be32(Bytes(buf+4,4)));
++    number(res,5,0);number(res,9,1024);
++    assert(write(c[1],res.data(),res.size())==ssize_t(res.size()));
++  }
++  relay.pump();
++  for(int i:{0,2}) {
++    int status=-1;assert(recv(app[i][0],&status,4,MSG_DONTWAIT)==4 && !status);
++    assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)==17 && buf[0]==2);
++  }
++  n=fill();
++  assert(write(app[0][0],"abcd",4)==4);
++  relay.pump();drain(n);relay.pump();
++  assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)==12 && buf[0]==3 && !memcmp(buf+8,"abcd",4));
++  n=fill();
++  assert(write(app[2][0],"old",3)==3);
++  relay.pump();relay.stop(true);drain(n);
++  assert(relay.attach_provider(c[0],8));relay.pump();
++  assert(recv(c[1],buf,sizeof buf,MSG_DONTWAIT)<0 && errno==EAGAIN);
++  for(int fd:{app[0][0],app[2][0],c[0],c[1]})close(fd);
++  puts("divert: saturated provider, ordered retry, cancellation, payload and generation isolation OK");
++}
 +int main(){
 +  for(int v:{0,1}) {
 +    auto pid=fork();assert(pid>=0);
@@ -6702,6 +7058,7 @@ index 0000000..5329789
 +  auto unscoped=init;
 +  attr(unscoped,20,Packet{2});
 +  attr(unscoped,29,Packet{1,0,0,0});
++  pressure(origin,unscoped);
 +  assert(mapped.input(unscoped) && mapped.ready());
 +  assert(mapped.input(map) && mapped.allows(origin) && !mapped.allows(other));
 +  assert(!mapped.input(broken) && !mapped.ready() && !mapped.allows(origin));
@@ -6716,7 +7073,7 @@ index 0000000..5329789
 +  assert(!relay.provider_attached() && !relay.provider_ready());
 +  assert(!strcmp(relay.control_record().reason,"unsupported_flags"));
 +  assert(relay.control_record().op==6 && relay.control_record().tag==29);
-+  assert(relay.attach_provider(control[0]));
++  assert(relay.attach_provider(control[0],5));
 +  for(auto& packet:{init,map}) {
 +    assert(write(control[1],packet.data(),packet.size())==ssize_t(packet.size()));
 +    relay.pump();
@@ -6731,7 +7088,17 @@ index 0000000..5329789
 +  assert(snapshot==header(11,0) && relay.provider_ready());
 +  test_async(relay,control[1],origin);
 +  test_proxy_udp(relay,control[1],origin);
-+  for (int mode=0;mode<4;mode++){
++  struct Counts {unsigned sent=0,received=0,malformed=0,cancelled=0;} counts;
++  relay.observe(&counts,nullptr);
++  relay.observe_flow([](void *arg,const char *stage,uint32_t id,unsigned op,unsigned error){
++    auto& stats=*static_cast<Counts*>(arg);
++    assert(id);
++    if (!strcmp(stage,"sent")) {assert(op==1 && !error);++stats.sent;}
++    else if (!strcmp(stage,"received")) {assert(op==2 && (!error || error==61));++stats.received;}
++    else if (!strcmp(stage,"malformed")) {assert(op==2 && error==EPROTO);++stats.malformed;}
++    else {assert(!strcmp(stage,"no_reply") && op==1 && error==ECANCELED);++stats.cancelled;}
++  });
++  for (int mode=-1;mode<4;mode++){
 +    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,local));
 +    Packet dst={16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0};
 +    assert(relay.open(local[1],dst,true)==EACCES);
@@ -6745,7 +7112,9 @@ index 0000000..5329789
 +    assert(request[request.size()-62]==24 && request[request.size()-57]==11);
 +    auto id=be32(request.subspan(4));
 +    auto post=[&](Packet p){assert(write(control[1],p.data(),p.size())==ssize_t(p.size()));relay.pump();};
++    if (mode==-1) {close(local[0]);relay.pump();assert(!relay.count());continue;}
 +    auto res=header(2,id);
++    number(res,10,5);
 +    number(res,5,mode==1?61:0);number(res,9,3);
 +    if(mode==2)res.pop_back();
 +    post(res);
@@ -6777,16 +7146,17 @@ index 0000000..5329789
 +    }
 +    close(local[0]);
 +  }
++  assert(counts.sent==5 && counts.received==3 && counts.malformed==1 && counts.cancelled==1);
 +  assert(!relay.provider_ready());
 +  for(int fd:{control[0],control[1],tun[0],tun[1]})close(fd);
 +  puts("relay: utun SYN, teardown, reconnect, app map, origin metadata, TCP provider flow, bidirectional half-close, credit, denial and detach OK");
 +}
 diff --git a/tests/host/userroutes.cpp b/tests/host/userroutes.cpp
 new file mode 100644
-index 0000000..842903b
+index 0000000..ae9d3f5
 --- /dev/null
 +++ b/tests/host/userroutes.cpp
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,124 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "routes.h"
 +#include <cassert>
@@ -6832,6 +7202,25 @@ index 0000000..842903b
 +  puts("split IPv4: all 256 first octets, peer gateway, flags, export, teardown OK");
 +}
 +int main() {
++  for (uint32_t gw:{0u,0x0142a8c0u}) {
++    Packet q(108);
++    q[0]=108;q[2]=5;q[3]=4;q[12]=1;q[20]=195;q[23]=128;
++    q[92]=16;q[93]=2;q[96]=9;q[99]=26;
++    Packet copy=q;
++    assert(!Routes::ethernet_get(copy,0,gw) && copy==q);
++    copy[4]=5;assert(!Routes::ethernet_get(copy,1,gw));
++    copy=q;copy[96]=127;assert(!Routes::ethernet_get(copy,1,gw));
++    copy=q;copy[93]=30;assert(!Routes::ethernet_get(copy,1,gw));
++    assert(Routes::ethernet_get(q,0xd542a8c0u,gw));
++    assert(q.size()==q[0] && q[4]==4 && q[12]==0x37 && q[20]==195 && q[23]==128);
++    assert(le32(Bytes(q).subspan(40))==1500 && q[96]==0);
++    size_t dl=q.size()-28;
++    assert(q[dl+1]==18 && q[dl+2]==4 && q[dl+4]==6 && !memcmp(q.data()+dl+8,"en0",3));
++    assert(le32(Bytes(q).subspan(dl+16))==0xd542a8c0u);
++    if (gw) assert(q[109]==2 && le32(Bytes(q).subspan(112))==gw);
++    else assert(q[109]==18 && q[112]==6);
++  }
++  puts("IPv4 GET: en0 gateway, direct link, source, scope and sequence OK");
 +  split_ipv4();
 +  {
 +    Routes routes;
