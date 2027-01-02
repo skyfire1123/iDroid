@@ -4242,10 +4242,10 @@ index 0000000..12d9d1f
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..fad0a9c
+index 0000000..f3d9f69
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1616 @@
+@@ -0,0 +1,1640 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -4492,17 +4492,52 @@ index 0000000..fad0a9c
 +bool live(const Control& c) {
 +  return c.owner>0 && (kill(c.owner,0)==0 || errno!=ESRCH);
 +}
++// Called under state->lock only at irreversible group termination. The
++// diagnostic reason must never decide whether a membership survives.
++static void withdraw_proxy_locked(Control& c,const char *reason) {
++  c.usable=false;
++  auto changed=state->policies.retire(c.unit);
++  ++state->epoch;
++  trace(Event::release,"retire unit=%u gen=%u snapshots=%u reason=%s",
++        c.unit,c.generation,changed,reason);
++}
++// A killed owner cannot run its worker epilogue. Only ESRCH proves death.
++// Leave pending fileports for Dropped::drain outside the query path. Clear
++// the old unit here so later slot reclamation cannot retire its successor.
++static ProviderOrder reap_proxies_locked() {
++  ProviderOrder order;
++  for (unsigned slot=max_tunnels;slot<control_count;slot++) {
++    auto& c=control(slot);
++    if (!c.owner || !c.unit) continue;
++    if (live(c)) {
++      if (c.usable) order.add(c.unit,c.order);
++      continue;
++    }
++    withdraw_proxy_locked(c,"owner_dead");
++    state->results.disconnect(owner_id(slot,c.generation),millis());
++    c.unit=0;
++    c.owner=0;
++  }
++  return order;
++}
 +// Keep existing groups alive until their last fileport closes. An
 +// automatic reconnect must never inherit the old group's policy or jobs.
 +unsigned group_slot(uint32_t unit) {
 +  for (unsigned i=max_tunnels;i<control_count;++i)
-+    if (control(i).unit==unit && live(control(i))) return i;
++    if (unit && control(i).unit==unit && live(control(i))) return i;
 +  return control_count;
 +}
 +int choose_group(uint32_t& unit,unsigned& slot) {
-+  if (unit && group_slot(unit)!=control_count) return EBUSY;
++  reap_proxies_locked();
++  // Do not recycle a unit if its owner exits between the sweep and
++  // allocation. The next sweep must retire the old membership first.
++  auto occupied=[](unsigned n) {
++    for (const auto& c:state->proxies) if (c.owner && c.unit==n) return true;
++    return false;
++  };
++  if (unit && occupied(unit)) return EBUSY;
 +  for (slot=max_tunnels;slot<control_count;++slot)
-+    if (!live(control(slot)) && workers[slot]==-1) break;
++    if (!control(slot).owner && workers[slot]==-1) break;
 +  if (slot==control_count) return ENOSPC;
 +  // Aggregate NECP results address units 1..30. Never recycle a
 +  // number still referenced by an applied policy or a pending draft.
@@ -4519,7 +4554,7 @@ index 0000000..fad0a9c
 +  for (unsigned i=0;i<30;++i) {
 +    auto n=state->next_unit++;
 +    if (state->next_unit>30) state->next_unit=1;
-+    if (group_slot(n)==control_count && !reserved(n)) {unit=n;return 0;}
++    if (!occupied(n) && !reserved(n)) {unit=n;return 0;}
 +  }
 +  return ENOSPC;
 +  return 0;
@@ -4612,7 +4647,8 @@ index 0000000..fad0a9c
 +          (unsigned long long)p.up,(unsigned long long)p.down,(unsigned long long)p.delivered,credit,p.rollovers);
 +  });
 +  bool ready=w->proxy && r->attach_provider(w->peer,w->unit);
-+  for (;;) {
++  if (w->proxy && !ready) reason="provider_attach_failed";
++  while (!w->proxy || ready) {
 +    // Pending connects used to skip the poll at the bottom indefinitely.
 +    // Observe a closed peer even under a continuous stream of new jobs.
 +    pollfd closed{w->peer,0,0};
@@ -4628,16 +4664,13 @@ index 0000000..fad0a9c
 +    Interface cfg;
 +    uint32_t current=0;
 +    int hint=0;
-+    bool exiting;
++    bool exiting=false;
 +    {
 +      shm::Hold guard(state->lock);
 +      auto& c=control(w->slot);
-+      if (c.generation!=w->generation) break;
-+      exiting=c.owner!=getpid();
++      if (c.generation!=w->generation || c.owner!=getpid() || c.unit!=w->unit) break;
 +      hint=c.receive_hint;
-+      if (!exiting && w->proxy && abandoned_locked(c)) {
-+        c.usable=false;
-+        ++state->epoch;
++      if (w->proxy && abandoned_locked(c)) {
 +        reason="failed_policy_closed";
 +        break;
 +      }
@@ -4685,7 +4718,7 @@ index 0000000..fad0a9c
 +    {
 +      shm::Hold guard(state->lock);
 +      auto& c=control(w->slot);
-+      if (c.owner!=getpid() || c.generation!=w->generation ||
++      if (c.owner!=getpid() || c.generation!=w->generation || c.unit!=w->unit ||
 +          (!w->proxy && current!=t->revision)) usable=false;
 +      else if (c.usable!=usable || (w->proxy && c.order!=r->provider_order())) {
 +        if (w->proxy) c.order=r->provider_order();
@@ -4746,17 +4779,9 @@ index 0000000..fad0a9c
 +  {
 +    shm::Hold guard(state->lock);
 +    auto& c=control(w->slot);
-+    // A failed probe, unready provider or temporary loss of usability is
-+    // not a policy withdrawal. Only retire the matching final peer close.
-+    if (w->proxy && c.owner==getpid() && c.generation==w->generation &&
-+        c.unit==w->unit && !strcmp(reason,"last_close")) {
-+      auto changed=state->policies.retire(c.unit);
-+      trace(Event::release,"retire unit=%u gen=%u snapshots=%u",c.unit,c.generation,changed);
-+      ++state->epoch;
-+    }
-+    if (c.generation==w->generation && c.usable) {
-+      c.usable=false;
-+      ++state->epoch;
++    if (c.owner==getpid() && c.generation==w->generation && c.unit==w->unit) {
++      if (w->proxy) withdraw_proxy_locked(c,reason);
++      else if (c.usable) {c.usable=false;++state->epoch;}
 +    }
 +  }
 +  {Hold stack(stack_lock);r.reset();}
@@ -4764,14 +4789,16 @@ index 0000000..fad0a9c
 +  {
 +    Dropped dropped;
 +    shm::Hold guard(state->lock);
-+    if (control(w->slot).generation==w->generation) {
++    auto& c=control(w->slot);
++    if (c.owner==getpid() && c.generation==w->generation && c.unit==w->unit) {
 +      dropped.drain(w->slot);
 +      clear_locked(w->slot);
 +    }
 +  }
 +  Hold lock(transfer);
 +  close(w->peer);
-+  workers[w->slot].store(-1);
++  int expected=w->peer;
++  workers[w->slot].compare_exchange_strong(expected,-1);
 +  return nullptr;
 +}
 +}
@@ -4779,7 +4806,7 @@ index 0000000..fad0a9c
 +  if (!state) return {};
 +  std::string result;
 +  result.reserve(46000);
-+  result+="netlab_build=" NETLAB_BUILD " flow_revision=4\n";
++  result+="netlab_build=" NETLAB_BUILD " flow_revision=5\n";
 +  auto& h=state->history;
 +  shm::Hold guard(h.lock);
 +  if (h.first_rejection[0]) {
@@ -4949,7 +4976,7 @@ index 0000000..fad0a9c
 +    t.routes={};t.routes.index_id=t.config.index;
 +    ++t.revision;
 +  }
-+  c.startup={};
++  c.startup={};c.receive_hint=0;
 +  c.identity.cookie=cookie;
 +  c.order=INT32_MAX;c.usable=false;c.owner=getpid();c.unit=unit;++c.generation;
 +  workers[slot]=handle;
@@ -5396,10 +5423,7 @@ index 0000000..fad0a9c
 +}
 +uint32_t path_epoch() {return state ? state->epoch.load() : 0;}
 +static ProviderOrder provider_order_locked() {
-+  ProviderOrder groups;
-+  for (auto& c:state->proxies)
-+    if (c.usable && live(c)) groups.add(c.unit,c.order);
-+  return groups;
++  return reap_proxies_locked();
 +}
 +static Selection select_locked(Target target,const Client& client,pid_t me,uint32_t own_group,uint32_t declined=0) {
 +  auto wire=wire_v4(target.sa);
@@ -7986,10 +8010,10 @@ index 0000000..eb2ac23
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..5b90c6a
+index 0000000..608e27b
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,486 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
 +#include "../../kernel/network_route.h"
@@ -8191,6 +8215,37 @@ index 0000000..5b90c6a
 +  Client caller{42,501,{1}};
 +  Packet v4{16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0},v6(28);
 +  v6[0]=28;v6[1]=30;v6[2]=1;v6[3]=187;v6[8]=253;v6[23]=1;
++  {
++    // 3001: unit 3 dies before fd 13 rolls back and unit 4 closes.
++    // Ticket HTTPS and DNS must work before a replacement can register.
++    auto t=std::make_unique<PolicyTable>();
++    Packet raw={2,4,0,0,0,1,0,0,0,3,2,0,0,0,8,0,4,5,0,0,0,4,4,0,0,128},out;
++    assert(!t->open(144,13));
++    auto op=[&](unsigned n,Packet in={}){return t->action(144,13,n,in,out,256);};
++    for (unsigned i=0;i<256;i++) {
++      unsigned unit=i%2?5:3;
++      t->attached(unit);
++      raw[raw.size()-4]=uint8_t(Decision::bit(unit));
++      assert(!op(1,raw) && !op(4));
++      Available active{};active.proxy_unit=unit;active.order.add(unit,1);
++      for (auto peer:{v4,v6}) {
++        auto a=select_path(*t,routes,{peer,6},caller,active);
++        assert(a.parameter==unit && a.aggregate==Decision::bit(unit) && !a.error);
++        auto rest=active;rest.declined=unit;
++        assert(can_continue(a,select_path(*t,routes,{peer,6},caller,rest),unit));
++        assert(select_path(*t,routes,{peer,6},caller,{}).error==ENETDOWN);
++      }
++      assert(op(1,{0})==ENOTSUP);
++      assert(t->retire(unit)==2 && op(4)==ENOTSUP);
++      assert(!t->retire(4));
++      for (auto peer:{v4,v6}) for (unsigned proto:{6,17}) {
++        if (proto==17) {peer[2]=0;peer[3]=53;}
++        auto plain=select_path(*t,routes,{peer,proto},caller,{});
++        assert(plain.policy==1 && !plain.error && !plain.aggregate);
++      }
++    }
++    puts("NECP: 256 same-session restarts with rejected apply, DNS and ticket path selection OK");
++  }
 +  {
 +    auto t=std::make_unique<PolicyTable>();
 +    auto& g=t->groups[0];g.key.pid=1;g.applied.count=1;
