@@ -4242,10 +4242,10 @@ index 0000000..12d9d1f
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..f394edb
+index 0000000..fad0a9c
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1606 @@
+@@ -0,0 +1,1616 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -4511,7 +4511,7 @@ index 0000000..f394edb
 +      for (auto set:{&g.applied,&g.draft})
 +        for (unsigned i=0;i<set->count;++i) {
 +          const auto& r=set->slots[i].rule.result;
-+          if (r.action==Decision::divert && r.unit==n) return true;
++          if (r.action==Decision::divert && (r.members()&Decision::bit(n))) return true;
 +        }
 +    return false;
 +  };
@@ -4578,7 +4578,7 @@ index 0000000..f394edb
 +      if (set==&g.draft && g.key.invalid) continue;
 +      for (unsigned i=0;i<set->count;++i) {
 +        auto d=set->slots[i].rule.result;
-+        if (d.action==Decision::divert && d.unit==c.unit) return false;
++        if (d.action==Decision::divert && (d.members()&Decision::bit(c.unit))) return false;
 +      }
 +    }
 +  }
@@ -4620,7 +4620,8 @@ index 0000000..f394edb
 +    if (w->proxy) closed.events=POLLRDHUP;
 +#endif
 +    if (poll(&closed,1,0)>0 && (closed.revents&(POLLHUP|POLLERR|POLLNVAL|closed.events))) {
-+      reason="peer_closed";
++      reason=(closed.revents&POLLNVAL)?"invalid_fd":(closed.revents&POLLERR)?"peer_error":
++             (closed.revents&POLLHUP)?"last_close":"provider_write_closed";
 +      break;
 +    }
 +    Job job{};
@@ -4745,6 +4746,14 @@ index 0000000..f394edb
 +  {
 +    shm::Hold guard(state->lock);
 +    auto& c=control(w->slot);
++    // A failed probe, unready provider or temporary loss of usability is
++    // not a policy withdrawal. Only retire the matching final peer close.
++    if (w->proxy && c.owner==getpid() && c.generation==w->generation &&
++        c.unit==w->unit && !strcmp(reason,"last_close")) {
++      auto changed=state->policies.retire(c.unit);
++      trace(Event::release,"retire unit=%u gen=%u snapshots=%u",c.unit,c.generation,changed);
++      ++state->epoch;
++    }
 +    if (c.generation==w->generation && c.usable) {
 +      c.usable=false;
 +      ++state->epoch;
@@ -4770,7 +4779,7 @@ index 0000000..f394edb
 +  if (!state) return {};
 +  std::string result;
 +  result.reserve(46000);
-+  result+="netlab_build=" NETLAB_BUILD " flow_revision=3\n";
++  result+="netlab_build=" NETLAB_BUILD " flow_revision=4\n";
 +  auto& h=state->history;
 +  shm::Hold guard(h.lock);
 +  if (h.first_rejection[0]) {
@@ -4948,7 +4957,8 @@ index 0000000..f394edb
 +  pthread_t thread;
 +  int err=create_host_thread(&thread,nullptr,run,w);
 +  if (err) {delete w;close(handle);workers[slot]=-1;clear_locked(slot);return err;}
-+  if (!proxy) state->tunnels[slot].reservation.release(getpid(),fd);
++  if (proxy) state->policies.attached(unit);
++  else state->tunnels[slot].reservation.release(getpid(),fd);
 +  pthread_detach(thread);
 +  if (unsigned(fd)<watched.size()) watched.set(fd);
 +  ++state->epoch;
@@ -6250,10 +6260,10 @@ index 0000000..10a929e
 +#endif
 diff --git a/kernel/usernet/table.h b/kernel/usernet/table.h
 new file mode 100644
-index 0000000..16822b0
+index 0000000..c7205c1
 --- /dev/null
 +++ b/kernel/usernet/table.h
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,241 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -6302,6 +6312,31 @@ index 0000000..16822b0
 +  struct Group {Entry key;std::bitset<65536> aliases{};Set draft,applied;};
 +  // nesessionmanager opens separate sessions per priority and service.
 +  Group groups[32]{};
++  // Keep policy IDs and original TLVs queryable across teardown. Only the
++  // compiled transparent membership expires. A pending apply or a rollback
++  // must never republish a member from a previous control generation.
++  uint32_t withdrawn=0;
++  static bool expired(const Decision& d) {
++    return d.action==Decision::divert && d.transparent && !d.members();
++  }
++  static bool remove_members(Decision& d,uint32_t bits) {
++    if (d.action!=Decision::divert || !d.transparent || !(d.members()&bits)) return false;
++    d.mask=d.members()&~bits;
++    d.unit=d.mask && !(d.mask&(d.mask-1)) ? 1u+__builtin_ctz(d.mask) : 0;
++    return true;
++  }
++  unsigned retire(unsigned unit) {
++    auto bit=Decision::bit(unit);
++    if (!bit) return 0;
++    withdrawn|=bit;
++    unsigned changed=0;
++    for (auto& g:groups) if (g.key.pid)
++      for (auto set:{&g.applied,&g.draft})
++        for (unsigned i=0;i<set->count;i++)
++          changed+=remove_members(set->slots[i].rule.result,bit);
++    return changed;
++  }
++  void attached(unsigned unit) { withdrawn&=~Decision::bit(unit); }
 +  Group *get(int pid,int fd) {
 +    if (pid<=0 || fd<0) return nullptr;
 +    for (auto& g:groups) if(g.key.pid==pid && (g.key.fd==fd || (unsigned(fd)<g.aliases.size() && g.aliases[fd]))) return &g;
@@ -6344,11 +6379,22 @@ index 0000000..16822b0
 +        g->key.tx={};
 +      }
 +      auto rule=Rule::decode(in);
-+      if (rule) g->key.tx.observe(*rule);
++      if (rule) {
++        remove_members(rule->result,withdrawn);
++        if (!expired(rule->result)) g->key.tx.observe(*rule);
++        // Reclaim only inert records when the draft would otherwise fill up.
++        if (s.count==capacity) {
++          auto end=std::remove_if(s.slots,s.slots+s.count,[](const Slot& slot){
++            return expired(slot.rule.result);
++          });
++          s.count=unsigned(end-s.slots);
++        }
++      }
 +      if (!rule || in.size()>sizeof(Slot::raw) || s.count>=capacity || cap<4) {
 +        g->key.invalid=true;return !rule?ENOTSUP:ENOBUFS;
 +      }
 +      for (unsigned i=0;i<s.count;++i) if(s.slots[i].rule.order==rule->order) {
++        if (expired(rule->result) || expired(s.slots[i].rule.result)) continue;
 +        // Order is a sort key, not an ID. Several provider exclusions
 +        // can share one order while an old PID is being retired.
 +        if (rule->result.action==Decision::skip &&
@@ -7940,10 +7986,10 @@ index 0000000..eb2ac23
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..926a511
+index 0000000..5b90c6a
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,455 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
 +#include "../../kernel/network_route.h"
@@ -8210,7 +8256,16 @@ index 0000000..926a511
 +      assert(after_decline(stale,false,pair,second,3,proto)==Decline::handoff);
 +      assert(after_decline(s,false,pair,second,3,proto)==Decline::reject);
 +      assert(after_decline({},false,pair,second,3,proto)==Decline::handoff);
-+      r.result.mask=4;
++      // A dead transparent member must disappear from both the client
++      // token and the fallback decision. Never relax stale token checks.
++      assert(t->retire(4)==1);
++      auto current=select_path(*t,routes,dst,caller,live);
++      auto fallback=select_path(*t,routes,dst,caller,declined);
++      assert(current.aggregate==4 && fallback.policy==1 && !fallback.error);
++      assert(after_decline(s,false,current,fallback,3,proto)==Decline::resume);
++      assert(after_decline(stale,false,current,fallback,3,proto)==Decline::reject);
++      t->attached(4);
++      assert(select_path(*t,routes,dst,caller,live).aggregate==4);
 +      auto duplicate=token;number(duplicate,10,0);
 +      assert(s.parse(duplicate,field)==EINVAL && field==10);
 +      for (uint32_t mask:{0u,0x40000000u,0x80000004u}) {
@@ -9214,10 +9269,10 @@ index 0000000..a418f2c
 +}
 diff --git a/tests/host/usertable.cpp b/tests/host/usertable.cpp
 new file mode 100644
-index 0000000..eb2be80
+index 0000000..8e4ea14
 --- /dev/null
 +++ b/tests/host/usertable.cpp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,290 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "table.h"
 +#include <cassert>
@@ -9239,6 +9294,48 @@ index 0000000..eb2be80
 +      tlv(p,3,{8,0});tlv(p,3,{11,0,proto,0});tlv(p,3,{24,1,3,0,0,0});tlv(p,3,{31,1});
 +      return p;
 +    };
++    {
++      // 2901: rejected APPLY on fd 13, final close of units 1/2, then
++      // unit 3 declined an ordinary flow and the old unit 1 won again.
++      auto p=std::make_unique<PolicyTable>();
++      assert(!p->open(135,13) && p->duplicate(135,13,2020));
++      auto op=[&](unsigned n,Packet bytes={}){return p->action(135,13,n,bytes,out,256);};
++      Client c{42,501};
++      auto pick=[&](unsigned proto,unsigned declined=0){return p->match(sa,proto,c,0,declined);};
++      assert(!op(1,divert(6,3)));auto old=out;
++      assert(!op(1,divert(17,3)) && !op(4));
++      assert(!op(3,old) && op(1,{0})==ENOTSUP && op(4)==ENOTSUP);
++      assert(p->retire(1)==4 && p->retire(1)==0);
++      assert(pick(6).members()==2 && pick(17).unit==2);
++      assert(op(4)==ENOTSUP && p->retire(2)==4);
++      assert(!op(2,old) && out==divert(6,3));
++      for (auto proto:{6,17}) assert(pick(proto).action==Decision::unmatched);
++      assert(!op(1,divert(6,1)) && !op(4)); // late replay before reuse
++      assert(pick(6).action==Decision::unmatched);
++      assert(!op(3,old) && !op(1,divert(6,4)) && !op(4));
++      p->attached(1);
++      assert(pick(6).members()==4 && pick(6,3).action==Decision::unmatched);
++      assert(!op(6) && !op(1,divert(6,5)));
++      assert(p->retire(3)==2 && !op(4) && pick(6).members()==1);
++      assert(!op(6) && !op(1,in) && !op(4)); // mandatory unit 7
++      assert(!p->retire(7) && pick(6).unit==7 && !pick(6).transparent);
++      assert(!op(6));
++      Packet deny;tlv(deny,2,{1,0,0,0});tlv(deny,3,{8,0});tlv(deny,4,{3});
++      assert(!op(1,deny) && !op(1,divert(6,1)) && !op(4));
++      assert(p->retire(1)==2 && pick(6).action==Decision::drop);
++      assert(!op(6));
++      for (unsigned i=0;i<512;i++) {
++        auto unit=i%30+1;auto bit=Decision::bit(unit);
++        p->attached(unit);
++        auto raw=divert(6,1);
++        for(unsigned j=0;j<4;j++) raw[15+j]=uint8_t((bit|0x80000000u)>>(8*j));
++        assert(!op(1,raw) && !op(4) && pick(6).members()==bit);
++        assert(p->retire(unit)==2 && pick(6).action==Decision::unmatched);
++      }
++      p->close(135,13);assert(p->get(135,2020));p->close(135,2020);
++      assert(!p->get(135,2020));
++      puts("NECP: rejected apply, rollback, partial masks, late replay, mandatory/deny and 512 reconnects OK");
++    }
 +    auto tcp=divert(6,128),udp=divert(17,128);
 +    assert(!Rule::decode(divert(6,0)));
 +    auto multi=Rule::decode(divert(6,3));
