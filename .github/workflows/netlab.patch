@@ -394,7 +394,7 @@ index eca51b7..9c297c6 100644
        // anything else is ENOTDIR (the resolver drops the slash).
        size_t len = strlen(name);
 diff --git a/kernel/bsd_if.cpp b/kernel/bsd_if.cpp
-index b44c15c..06984ba 100644
+index b44c15c..5e7cbe9 100644
 --- a/kernel/bsd_if.cpp
 +++ b/kernel/bsd_if.cpp
 @@ -3,6 +3,10 @@
@@ -694,6 +694,21 @@ index b44c15c..06984ba 100644
      }
      // SIOCGIFAFLAG_IN6 (in6_ifreq): the addresses listed for en0 are the host's usable
      // ones, none tentative, duplicated or detached.
+@@ -661,8 +808,12 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+     case 0xc020698au: return answer(lo || net_if_info().addr || wifi::carplay_link() ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
+     case 0xc02069a0u: return answer(uint32_t{!lo && !wifi::carplay_link() && network_route().expensive()});  // SIOCGIFEXPENSIVE
+-    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
+-      uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
++    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily
++      uint32_t sub = 0;
++      if (!lo && wifi::enabled()) {
++        const auto route = network_route();
++        sub = route.wifi_subfamily(true, wifi::carplay_link() || wifi::control_plane());
++      }
+       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
+       return answer(kind);
+     }
 diff --git a/kernel/bsd_misc.cpp b/kernel/bsd_misc.cpp
 index 259b591..3da0ae6 100644
 --- a/kernel/bsd_misc.cpp
@@ -7925,12 +7940,13 @@ index 0000000..eb2ac23
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..42ba2b7
+index 0000000..926a511
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,446 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
++#include "../../kernel/network_route.h"
 +#include "completion.h"
 +#include "group.h"
 +#include <cassert>
@@ -7944,6 +7960,21 @@ index 0000000..42ba2b7
 +  return b;
 +}
 +int main() {
++  {
++    idroid::trap::NetworkRoute path{1,0,0,0,true};
++    for (unsigned i=0;i<1000;++i) {
++      path.flags=(i<<8)|0x6d; // published metered cellular default
++      assert(path.expensive() && path.functional_type()==5);
++      assert(path.media(true)==0x20 && !path.wifi_subfamily(true,false));
++      assert(path.wifi_subfamily(true,true)==3);
++      path.flags=(i<<8)|0x27; // Wi-Fi
++      assert(path.functional_type()==3 && path.wifi_subfamily(true,false)==3);
++      assert(!path.wifi_subfamily(false,false));
++      path.flags=(i<<8)|0x25; // VPN with no physical transport metadata
++      assert(!path.functional_type() && path.wifi_subfamily(true,false)==3);
++    }
++    puts("en0: cellular, Wi-Fi, CarPlay and VPN transport transitions OK");
++  }
 +  {
 +    Interface t{};
 +    uint8_t data[112]{};
@@ -10122,3 +10153,19 @@ index 73094b6..e4b3d47 100644
    datagram_error_is_no_end(EV_ADD);
    datagram_error_is_no_end(EV_ADD | EV_CLEAR);
    datagram_error_does_not_disconnect(EV_ADD);
+diff --git a/kernel/network_route.h b/kernel/network_route.h
+index 86a117a..3c9a814 100644
+--- a/kernel/network_route.h
++++ b/kernel/network_route.h
+@@ -22,6 +22,11 @@ struct NetworkRoute {
+   int32_t media(bool wifi_bridge) const {
+     return wifi_bridge && functional_type() != 5 ? 0x80 : 0x20;
+   }
++  // Darwin SIOCGIFTYPE and SIOCGIFMEDIA must agree on the effective
++  // transport. A cellular default has no Wi-Fi association for configd.
++  uint32_t wifi_subfamily(bool bridge, bool carplay) const {
++    return bridge && (carplay || media(bridge)==0x80) ? 3u : 0u;
++  }
+   uint32_t functional_type() const {  // IFRTYPE_FUNCTIONAL_* in XNU bsd/net/if.h
+     if (!(flags & 4)) return 0;
+     switch (flags & (2 | 8 | 16)) {
