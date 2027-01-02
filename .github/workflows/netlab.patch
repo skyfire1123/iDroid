@@ -6606,7 +6606,7 @@ index 0000000..7b48002
 +git -C "$src" diff --quiet HEAD -- src COPYING || { echo "Modified lwIP dependency" >&2; exit 1; }
 +test -z "$(git -C "$src" ls-files --others -- src/)"
 diff --git a/scripts/test-usernet.sh b/scripts/test-usernet.sh
-new file mode 100644
+new file mode 100755
 index 0000000..595171a
 --- /dev/null
 +++ b/scripts/test-usernet.sh
