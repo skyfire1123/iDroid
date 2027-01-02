@@ -2087,10 +2087,10 @@ index 0000000..08e4946
 +#define LWIP_TIMEVAL_PRIVATE 0
 diff --git a/kernel/usernet/completion.h b/kernel/usernet/completion.h
 new file mode 100644
-index 0000000..8999ffc
+index 0000000..2b39a91
 --- /dev/null
 +++ b/kernel/usernet/completion.h
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,186 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -2108,6 +2108,21 @@ index 0000000..8999ffc
 +  timespec now{};
 +  clock_gettime(CLOCK_MONOTONIC,&now);
 +  return uint64_t(now.tv_sec)*1000+now.tv_nsec/1000000;
++}
++// Retry only interrupted waits. Never restart the budget or retry a connect.
++template<class Poll, class Clock>
++inline int wait_decision(pollfd& fd,uint64_t deadline,Poll wait,Clock clock) {
++  for (;;) {
++    auto now=clock();
++    if (now>=deadline) return 0;
++    int n=wait(&fd,1,int(deadline-now));
++    if (n>=0 || errno!=EINTR) return n;
++  }
++}
++inline int wait_decision(pollfd& fd,uint64_t deadline) {
++  return wait_decision(fd,deadline,[](pollfd* p,int count,int ms) {
++    return ::poll(p,count,ms);
++  },millis);
 +}
 +// Reserve the private stream's send capacity before publishing it to a
 +// nonblocking caller. The relay consumes exactly these bytes before its first
@@ -3074,10 +3089,10 @@ index 0000000..85fc325
 +}
 diff --git a/kernel/usernet/policy.h b/kernel/usernet/policy.h
 new file mode 100644
-index 0000000..0f9d0fd
+index 0000000..ee16820
 --- /dev/null
 +++ b/kernel/usernet/policy.h
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,426 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +// NECP policy TLV layout and constants: XNU bsd/net/necp.h. Host order on
@@ -3259,7 +3274,7 @@ index 0000000..0f9d0fd
 +    *this={};
 +    field=0;
 +    size_t count=0;
-+    bool has_unit=false;
++    bool has_unit=false,has_mask=false;
 +    while (!b.empty()) {
 +      field=b[0];
 +      if (b.size()<5) return EINVAL;
@@ -3273,7 +3288,11 @@ index 0000000..0f9d0fd
 +          has_unit=true;unit=be32(v);
 +          break;
 +        case 26:
-+          if (aggregate || n!=4 || !(aggregate=be32(v))) return EINVAL;
++          // An explicit empty aggregate is equivalent to no additional
++          // groups only when the provider itself is specified. Preserve
++          // this field on the wire and reject duplicates even after zero.
++          if (has_mask || n!=4) return EINVAL;
++          has_mask=true;aggregate=be32(v);
 +          break;
 +        case 20:
 +          if (!log_level.set(v)) return EINVAL;
@@ -3300,7 +3319,10 @@ index 0000000..0f9d0fd
 +      order[count++]=uint8_t(field);
 +    }
 +    field=0;
-+    if (!has_unit || (!unit && !aggregate)) {field=10;return EINVAL;}
++    if (!has_unit || (!unit && !aggregate)) {
++      field=has_unit && has_mask?26:10;
++      return EINVAL;
++    }
 +    if (!unit) {
 +      if (aggregate&0xc0000000u) {field=26;return EINVAL;}
 +      aggregate_only=true;
@@ -3499,10 +3521,10 @@ index 0000000..0f9d0fd
 +}
 diff --git a/kernel/usernet/relay.h b/kernel/usernet/relay.h
 new file mode 100644
-index 0000000..8f4b02d
+index 0000000..0195d3e
 --- /dev/null
 +++ b/kernel/usernet/relay.h
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,456 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "routes.h"
@@ -3597,7 +3619,11 @@ index 0000000..8f4b02d
 +      case 60:return ETIMEDOUT;
 +      case 65:return EHOSTUNREACH;
 +      case 100:return EPROTO;
-+      default:return ECONNREFUSED;
++      case 61:return ECONNREFUSED;
++      // A close before CONNECT_RESULT or an unknown provider error
++      // is not evidence of a refused TCP connection.
++      case 0:return ECONNABORTED;
++      default:return EPROTO;
 +    }
 +  }
 +  static int output(void *arg,const uint8_t *p,size_t n) {
@@ -4159,15 +4185,20 @@ index 0000000..12d9d1f
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..94d0ac4
+index 0000000..924f384
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1592 @@
+@@ -0,0 +1,1601 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
 +// guest processes, never the provider control fd or a host network socket.
 +#include "runtime.h"
++#if __has_include("netlab_build.h")
++#include "netlab_build.h"
++#else
++#define NETLAB_BUILD "local"
++#endif
 +#include "control.h"
 +#include "udp_endpoint.h"
 +#include "relay.h"
@@ -4251,7 +4282,7 @@ index 0000000..94d0ac4
 +  char last_detach[256]{},last_scope[256]{},last_token[256]{},first_token_error[256]{};
 +  char first_send[256]{},first_read[256]{},first_reply[256]{},first_failure[256]{};
 +  char first_snapshot[256]{},first_policy[256]{},first_write[256]{},first_rejection[256]{},first_down[256]{},first_route[256]{};
-+  char last_udp[256]{},last_stream[256]{},last_route[256]{};
++  char last_tcp[256]{},last_udp[256]{},last_stream[256]{},last_route[256]{};
 +  char lines[capacity][256]{};
 +  uint64_t next=0;
 +};
@@ -4291,6 +4322,7 @@ index 0000000..94d0ac4
 +             (unsigned long long)h.next,(long long)ts.tv_sec*1000+ts.tv_nsec/1000000,
 +             int(proc::self_pid()),limit.skipped,msg);
 +    limit.skipped=0;
++    if (kind==Event::option && !strncmp(msg,"tcp decline ",12)) memcpy(h.last_tcp,line,sizeof line);
 +    if (kind==Event::option && !strncmp(msg,"udp decline ",12)) memcpy(h.last_udp,line,sizeof line);
 +    if (kind==Event::delivery && !strncmp(msg,"stream ",7)) memcpy(h.last_stream,line,sizeof line);
 +    if (kind==Event::route && strstr(msg,"tunnel_live=1")) memcpy(h.last_route,line,sizeof line);
@@ -4680,7 +4712,8 @@ index 0000000..94d0ac4
 +std::string diagnostics() {
 +  if (!state) return {};
 +  std::string result;
-+  result.reserve(43000);
++  result.reserve(46000);
++  result+="netlab_build=" NETLAB_BUILD " flow_revision=3\n";
 +  auto& h=state->history;
 +  shm::Hold guard(h.lock);
 +  if (h.first_rejection[0]) {
@@ -4695,7 +4728,7 @@ index 0000000..94d0ac4
 +  for (const auto* stage:{h.first_send,h.first_read,h.first_reply,h.first_failure}) {
 +    if (stage[0]) {result+="first_flow ";result+=stage;result+='\n';}
 +  }
-+  for (auto line:{h.last_detach,h.last_scope,h.last_token,h.last_udp,h.last_stream,h.last_route})
++  for (auto line:{h.last_detach,h.last_scope,h.last_token,h.last_tcp,h.last_udp,h.last_stream,h.last_route})
 +    if (*line) {result+="last ";result+=line;result+='\n';}
 +  for (auto i=h.next>History::capacity?h.next-History::capacity:0;i<h.next;++i) {
 +    result+=h.lines[i%History::capacity];result+='\n';
@@ -5677,7 +5710,9 @@ index 0000000..94d0ac4
 +    if (async) {
 +      threads::BlockingGuard bg;
 +      pollfd wait{pair[0],POLLOUT,0};
-+      (void)poll(&wait,1,100);
++      // An interrupted wait must not publish a private pair before the
++      // provider's decision. Keep the original time budget across EINTR.
++      wait_decision(wait,std::min(expires,millis()+100));
 +    }
 +    shm::Hold guard(state->lock);
 +    auto *record=state->results.find(j.cookie);
@@ -5707,10 +5742,10 @@ index 0000000..94d0ac4
 +            retry_proxy=true;
 +          }
 +        }
-+        trace(Event::option,"%s decline unit=%u port=%u next_policy=%u next_unit=%u errno=%d handoff=%d remaining_ms=%llu mask=%x pinned=%d resume=%d",
++        trace(Event::option,"%s decline unit=%u port=%u next_policy=%u next_unit=%u errno=%d handoff=%d remaining_ms=%llu mask=%x pinned=%d resume=%d token_mask=%x async=%d",
 +              j.udp?"udp":"tcp",c.unit,unsigned(j.sa[2])*256u+j.sa[3],remaining.policy,remaining.parameter,
 +              remaining.error,retry_proxy,(unsigned long long)(expires-std::min(expires,millis())),
-+              original.aggregate,selector.unit && !selector.aggregate_only,error==transparent_continue);
++              original.aggregate,selector.unit && !selector.aggregate_only,error==transparent_continue,selector.aggregate,async);
 +      }
 +      trace(Event::relay,"transparent unit=%u gen=%u client=%d unchanged=%d resume=%d",
 +            c.unit,c.generation,int(caller.pid),valid,error==transparent_continue);
@@ -7840,10 +7875,10 @@ index 0000000..eb2ac23
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..5cda04e
+index 0000000..6237b69
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,418 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
 +#include "completion.h"
@@ -7973,6 +8008,11 @@ index 0000000..5cda04e
 +      Packet b29;number(b29,10,3);attr(b29,29,Packet{0,0,0,0});
 +      assert(!s.parse(b29,field) && s.flags.present);
 +      assert(!s.parse(b,field) && !s.flags.present);
++      auto empty=b29;number(empty,26,0);
++      assert(!s.parse(empty,field) && s.unit==3 && !s.aggregate_only);
++      assert(after_decline(s,false,{4,3,0,0,true,4},{},3,6)==Decline::reject);
++      number(empty,26,4);
++      assert(s.parse(empty,field)==EINVAL && field==26);
 +      auto wrong=b29;number(wrong,26,4);
 +      assert(s.parse(wrong,field)==EINVAL && field==26);
 +      attr(b29,18,Packet{1,2,3,4});attr(b29,21,Packet{'x','y','z'});
@@ -8259,10 +8299,10 @@ index 0000000..5cda04e
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..88e8f65
+index 0000000..f47cbc9
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,458 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include "path_query.h"
@@ -8495,16 +8535,41 @@ index 0000000..88e8f65
 +  assert(binding.matches(42,100,binding.image));
 +  test_async(relay,control[1],origin);
 +  test_proxy_udp(relay,control[1],origin);
++  {
++    pollfd p{-1,POLLOUT,0};
++    unsigned calls=0;
++    uint64_t now=100;
++    auto clock=[&]{return now;};
++    auto interrupt=[&](pollfd*,int,int ms){
++      assert(ms==100-int(calls)*25);++calls;now+=25;errno=EINTR;return -1;
++    };
++    assert(wait_decision(p,200,interrupt,clock)==0 && calls==4);
++    now=100;calls=0;
++    auto delayed=[&](pollfd* f,int count,int ms){
++      if (!calls) return interrupt(f,count,ms);
++      assert(ms==75);return 1;
++    };
++    assert(wait_decision(p,200,delayed,clock)==1);
++    assert(wait_decision(p,now)==0);
++  }
 +  // A provider decline and a transport failure are distinct. Drive the
 +  // relay with a real socketpair, including the asynchronous write barrier.
++  for (unsigned reply:{0u,61u,65535u})
++  for (bool legacy:{false,true}) for (unsigned len:{22u,27u})
 +  for (bool async:{false,true}) for (bool explicit_reply:{false,true}) {
++    if (!reply && explicit_reply) continue; // successful opens are covered below
 +    int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
 +    Packet dst{16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0};
-+    Packet input;attr(input,21,Packet(27,'a'));DivertFlow::target_fields(input,dst);
-+    number(input,10,0);number(input,26,16);attr(input,20,Packet{5,0,0,0});attr(input,29,Packet(4));
++    Packet input;attr(input,21,Packet(len,'a'));DivertFlow::target_fields(input,dst);
++    number(input,10,legacy?5:0);
++    if (!legacy) number(input,26,16);
++    attr(input,20,Packet{5,0,0,0});attr(input,29,Packet(4));
++    assert(input.size()==len+(legacy?62:71));
 +    unsigned field=0;FlowSelector s;
-+    assert(!s.parse(input,field) && s.aggregate_only);
-+    ProviderOrder order;order.add(5,1);s.unit=order.choose(s.aggregate);s.slot=8;s.generation=2;
++    assert(!s.parse(input,field) && s.aggregate_only==!legacy);
++    ProviderOrder order;order.add(5,1);
++    if (s.aggregate_only) s.unit=order.choose(s.aggregate);
++    s.slot=8;s.generation=2;
 +    assert(!s.match(dst,5,8,2));
 +    auto client=origin;client.set_selector(s);
 +    static Results::Record record;
@@ -8519,17 +8584,18 @@ index 0000000..88e8f65
 +    assert(n>ssize_t(input.size()) && packet[0]==1);
 +    assert(!memcmp(packet+n-input.size(),input.data(),input.size()));
 +    auto id=be32(Bytes(packet+4,4));
-+    auto response=header(explicit_reply?2:4,id);number(response,5,61);
++    auto response=header(explicit_reply?2:4,id);number(response,5,reply);
 +    number(response,explicit_reply?9:7,explicit_reply?0:2);
 +    assert(write(control[1],response.data(),response.size())==ssize_t(response.size()));
 +    relay.pump();
-+    assert(!relay.count() && record.status==ECONNREFUSED);
-+    assert(record.explicit_decline(99)==explicit_reply && !record.explicit_decline(100));
++    int expected=reply==61?ECONNREFUSED:reply?EPROTO:ECONNABORTED;
++    assert(!relay.count() && record.status==expected);
++    assert(record.explicit_decline(99)==(explicit_reply && reply==61) && !record.explicit_decline(100));
 +    Selection current{4,5,0,0,true,16};
 +    if (record.explicit_decline(99))
-+      assert(after_decline(s,false,current,{},5,6)==Decline::resume);
++      assert(after_decline(s,false,current,{},5,6)==(legacy?Decline::reject:Decline::resume));
 +    if (!async) {
-+      int status=0;assert(recv(pair[0],&status,4,MSG_DONTWAIT)==4 && status==ECONNREFUSED);
++      int status=0;assert(recv(pair[0],&status,4,MSG_DONTWAIT)==4 && status==expected);
 +    }
 +    close(pair[0]);
 +  }
