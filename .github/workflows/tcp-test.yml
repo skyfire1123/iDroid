@@ -8,7 +8,30 @@ permissions:
   contents: read
   actions: read
 jobs:
+  mac-input:
+    if: github.repository == 'skyfire1123/iDroid'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test the Mac session helper
+        run: |
+          set -eu
+          git apply .github/workflows/netlab.patch
+          clang -Wall -Wextra -Werror -framework CoreGraphics -framework CoreFoundation tests/host/mac_display_memory.c -o test-display
+          ./test-display
+          xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
+            -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
+            guest/panel/mac-input.c -o idroid-mac-input
+          codesign -f -s - idroid-mac-input
+          codesign --verify idroid-mac-input
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-session-helper
+          path: idroid-mac-input
+          retention-days: 1
   test-apk:
+    needs: mac-input
     if: github.repository == 'skyfire1123/iDroid'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -50,6 +73,10 @@ jobs:
           path: previous
           github-token: ${{ github.token }}
           run-id: 53134150730
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-session-helper
+          path: session
       - name: Verify pinned resources and build independent Android app
         run: |
           set -eu
@@ -62,6 +89,7 @@ jobs:
           mkdir -p "$dst/build/apk"
           # ART profiles refer to the old DEX. AGP regenerates both for the new app.
           unzip -q base.apk 'lib/*' 'assets/*' -x 'assets/dexopt/baseline.prof' 'assets/dexopt/baseline.profm' 'lib/*/lib*check.so' 'lib/*/libikernel.so' 'lib/*/libfwprep.so' 'lib/*/libidroidpanel.so' -d "$dst/build/apk"
+          install -m755 session/idroid-mac-input "$dst/build/apk/assets/daemons-mac/idroid-mac-input"
           libs="$dst/build/apk/lib/arm64-v8a"
           cp lib/arm64-v8a/libikernel.so "$libs/"
           cp build/android/fwprep "$libs/libfwprep.so"
@@ -85,11 +113,14 @@ jobs:
           "$bt/aapt2" dump xmltree "$apk" --file AndroidManifest.xml > manifest.txt
           if grep -F dev.idroid.panel manifest.txt; then exit 1; fi
           unzip -p "$apk" lib/arm64-v8a/libikernel.so | cmp - lib/arm64-v8a/libikernel.so
+          unzip -p "$apk" assets/daemons-mac/idroid-mac-input | cmp - session/idroid-mac-input
           unzip -p "$apk" lib/arm64-v8a/libfwprep.so | cmp - build/android/fwprep
           python3 - <<'PY'
           import zipfile
           with zipfile.ZipFile('base.apk') as a, zipfile.ZipFile('out/NetLab-dev-unsigned.apk') as b:
               for n in a.namelist():
+                  if n == 'assets/daemons-mac/idroid-mac-input':
+                      continue
                   if n in ('assets/dexopt/baseline.prof','assets/dexopt/baseline.profm'):
                       assert len(b.read(n))>0,n
                       continue
