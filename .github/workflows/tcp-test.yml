@@ -9,7 +9,7 @@ permissions:
   actions: read
 jobs:
   mac-input:
-    if: github.repository == 'skyfire1123/iDroid' && github.run_number != '23'
+    if: github.repository == 'skyfire1123/iDroid' && github.run_number != '24'
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -30,12 +30,28 @@ jobs:
           name: mac-session-helper
           path: idroid-mac-input
           retention-days: 1
+  kevent-arm:
+    if: github.repository == 'skyfire1123/iDroid'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test socket readiness on native arm64 Linux
+        run: |
+          set -eu
+          git apply .github/workflows/netlab.patch
+          test "$(uname -m)" = aarch64
+          mkdir -p build/usernet
+          "c++" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/host/keventwaitingtest.cpp -o build/usernet/keventwaiting
+          build/usernet/keventwaiting
   test-apk:
-    needs: mac-input
+    needs: [mac-input, kevent-arm]
     if: >-
-      !cancelled() && github.repository == 'skyfire1123/iDroid' &&
+      !cancelled() && needs.kevent-arm.result == 'success' && github.repository == 'skyfire1123/iDroid' &&
       (needs.mac-input.result == 'success' ||
-       (github.run_number == '23' && needs.mac-input.result == 'skipped'))
+       (github.run_number == '24' && needs.mac-input.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -77,20 +93,20 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 53134150730
       - uses: actions/download-artifact@v4
-        if: github.run_number != '23'
+        if: github.run_number != '24'
         with:
           name: mac-session-helper
           path: session
       # One run only. Run 21 built the identical signed helper before Linux failed.
       - uses: actions/download-artifact@v4
-        if: github.run_number == '23'
+        if: github.run_number == '24'
         with:
           name: mac-session-helper
           path: session
           github-token: ${{ github.token }}
           run-id: 53234172803
       - name: Verify pinned Mac helper and matching sources
-        if: github.run_number == '23'
+        if: github.run_number == '24'
         run: |
           set -eu
           echo '6e6ff8ba7a6b13b229cd7d8045ba6691499351d8ffa74129a8e0070d6c4268e7  session/idroid-mac-input' | sha256sum -c -

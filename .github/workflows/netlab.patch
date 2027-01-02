@@ -6607,7 +6607,7 @@ index 0000000..7b48002
 +test -z "$(git -C "$src" ls-files --others -- src/)"
 diff --git a/scripts/test-usernet.sh b/scripts/test-usernet.sh
 new file mode 100755
-index 0000000..595171a
+index 0000000..8d7a4d5
 --- /dev/null
 +++ b/scripts/test-usernet.sh
 @@ -0,0 +1,41 @@
@@ -6618,7 +6618,7 @@ index 0000000..595171a
 +src=work/lwip
 +scripts/prepare-usernet.sh
 +mkdir -p build/usernet
-+if [ "$(uname -s)" = Linux ]; then
++if [ "$(uname -sm)" = "Linux aarch64" ]; then
 +  "${CXX:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
 +    -ffunction-sections -fdata-sections -Wl,--gc-sections \
 +    tests/host/keventwaitingtest.cpp -o build/usernet/keventwaiting
