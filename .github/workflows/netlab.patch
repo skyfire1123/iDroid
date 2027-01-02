@@ -3521,10 +3521,10 @@ index 0000000..ee16820
 +}
 diff --git a/kernel/usernet/relay.h b/kernel/usernet/relay.h
 new file mode 100644
-index 0000000..0195d3e
+index 0000000..6078e5e
 --- /dev/null
 +++ b/kernel/usernet/relay.h
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,498 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "routes.h"
@@ -3546,6 +3546,7 @@ index 0000000..0195d3e
 +  struct Progress {
 +    int32_t client=0,worker=0;
 +    uint64_t start=0,up=0,down=0,delivered=0;
++    uint32_t rollovers=0;
 +  };
 + private:
 +  struct Pipe {
@@ -3561,6 +3562,11 @@ index 0000000..0195d3e
 +    user_stream *tcp=nullptr;
 +    user_dgram *udp=nullptr;
 +    Packet pending,notice,outgoing;
++    // Bound outstanding data per stream. A slow reader must not stall
++    // the shared provider socket or consume another flow's credit.
++    struct Window {Packet data,notice;};
++    std::deque<Window> windows;
++    size_t buffered=0;
 +    bool record_pending=false,waiting_credit=false;
 +    dgram_policy policy=nullptr;
 +    size_t offset=0;
@@ -3727,6 +3733,31 @@ index 0000000..0195d3e
 +    p.waiting_credit=false;
 +    return true;
 +  }
++  // Move at most one receive window at a time to the application.
++  // Return READ_NOTIFY only after the entire window reached its socket.
++  bool deliver(Pipe& p) {
++    if (p.pending.empty()) {
++      if (!p.windows.empty()) {
++        p.pending.swap(p.windows.front().data);
++        p.notice.swap(p.windows.front().notice);
++        p.windows.pop_front();
++      } else if (p.buffered) {
++        p.pending=p.flow.take(p.notice);
++        p.buffered=0;
++      }
++    }
++    if (p.pending.empty()) return true;
++    auto n=send(p.fd,p.pending.data()+p.offset,p.pending.size()-p.offset,MSG_NOSIGNAL|MSG_DONTWAIT);
++    if (n<0) return transient(errno);
++    if (!n) return false;
++    p.offset+=size_t(n);p.progress.delivered+=size_t(n);
++    if (p.offset==p.pending.size()) {
++      p.pending.clear();p.offset=0;
++      if (!p.notice.empty() && !p.flow.read_closed() && !forward(p.notice)) return false;
++      p.notice.clear();
++    }
++    return true;
++  }
 +  bool advance(Pipe& p) {
 +    if (p.completion.cookie) {
 +      pollfd check{p.fd,0,0};
@@ -3762,19 +3793,9 @@ index 0000000..0195d3e
 +      return true;
 +    }
 +    if (p.flow.datagram()) return advance_datagram(p);
-+    if (p.pending.empty()) p.pending=p.flow.take(p.notice);
-+    if (!p.pending.empty()) {
-+      auto n=send(p.fd,p.pending.data()+p.offset,p.pending.size()-p.offset,MSG_NOSIGNAL|MSG_DONTWAIT);
-+      if (n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) return false;
-+      if (n>0) {p.offset+=size_t(n);p.progress.delivered+=size_t(n);}
-+      if (p.offset==p.pending.size()) {
-+        p.pending.clear();p.offset=0;
-+        if (!p.notice.empty() && !forward(p.notice)) return false;
-+      }
-+      // A blocked local reader must not starve the independent upload.
-+      // Preserve queued data across a remote FIN, including partial sends.
-+      if (p.flow.read_closed() || p.flow.write_closed()) return true;
-+    }
++    if (!deliver(p)) return false;
++    if ((!p.pending.empty() || !p.windows.empty() || p.buffered) &&
++        (p.flow.read_closed() || p.flow.write_closed())) return true;
 +    // Deliver all queued bytes before signalling the provider's read EOF.
 +    if (p.flow.state()==DivertFlow::State::closed) return false;
 +    if (p.flow.read_closed() && !p.read_eof) {
@@ -3940,9 +3961,30 @@ index 0000000..0195d3e
 +        bool opening=flow.state()==DivertFlow::State::opening;
 +        // A duplicate close must not discard bytes waiting for the app.
 +        if (flow.state()==DivertFlow::State::closed) continue;
++        auto& pipe=*i->second;
++        const bool stream_data=packet[0]==3 && !flow.datagram();
++        // A pump can read 64 DATA records before advance(). The per-record
++        // limit is not a limit on the total traffic in one scheduling turn.
++        if (stream_data && !opening && !flow.read_closed() && packet.size()>8 &&
++            packet.size()-8<=65536 && pipe.buffered+packet.size()-8>65536) {
++          ++pipe.progress.rollovers;
++          if (!deliver(pipe)) {
++            forward(flow.finish(54));pipes.erase(i);continue;
++          }
++          if (pipe.buffered) {
++            if (pipe.windows.size()>=4) {
++              event("reader_full",i->first,3,ENOBUFS);
++              forward(flow.finish(55));pipes.erase(i);continue;
++            }
++            auto& w=pipe.windows.emplace_back();
++            w.data=flow.take(w.notice);pipe.buffered=0;
++          }
++        }
 +        bool accepted=flow.input(packet,provider_unit);
-+        if (accepted && packet[0]==3 && !flow.datagram())
-+          i->second->progress.down+=packet.size()-8;
++        if (accepted && stream_data) {
++          pipe.buffered+=packet.size()-8;
++          pipe.progress.down+=packet.size()-8;
++        }
 +        if (packet[0]==2 || !accepted || (packet[0]==4 && !i->second->ready))
 +          event(accepted?"received":"malformed",i->first,packet[0],accepted?flow.error():EPROTO);
 +        // Complete a failed open before reading the following CLOSE.
@@ -4185,10 +4227,10 @@ index 0000000..12d9d1f
 +}
 diff --git a/kernel/usernet/runtime.cpp b/kernel/usernet/runtime.cpp
 new file mode 100644
-index 0000000..924f384
+index 0000000..f394edb
 --- /dev/null
 +++ b/kernel/usernet/runtime.cpp
-@@ -0,0 +1,1601 @@
+@@ -0,0 +1,1606 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Independent utuns and divert groups per guest. A control's owner runs
 +// its worker. A fileport transfers ONLY a new socketpair endpoint across
@@ -4548,11 +4590,11 @@ index 0000000..924f384
 +  });
 +  if (w->proxy) r->observe_progress([](void *arg,uint32_t id,const Relay::Progress& p,uint32_t credit) {
 +    auto elapsed=millis()-p.start;
-+    if (!p.worker && elapsed<3000 && p.down==p.delivered) return;
++    if (!p.worker && elapsed<3000 && p.down==p.delivered && !p.rollovers) return;
 +    auto *ctx=static_cast<Worker*>(arg);
-+    trace(Event::delivery,"stream unit=%u gen=%u id=%u client=%d real=%d ms=%llu up=%llu down=%llu delivered=%llu credit=%u",
++    trace(Event::delivery,"stream unit=%u gen=%u id=%u client=%d real=%d ms=%llu up=%llu down=%llu delivered=%llu credit=%u rolls=%u",
 +          ctx->unit,ctx->generation,id,p.client,p.worker,(unsigned long long)elapsed,
-+          (unsigned long long)p.up,(unsigned long long)p.down,(unsigned long long)p.delivered,credit);
++          (unsigned long long)p.up,(unsigned long long)p.down,(unsigned long long)p.delivered,credit,p.rollovers);
 +  });
 +  bool ready=w->proxy && r->attach_provider(w->peer,w->unit);
 +  for (;;) {
@@ -5478,7 +5520,14 @@ index 0000000..924f384
 +  bool proxy=false,transparent=false;
 +  uint32_t generation,epoch,mtu;
 +  unsigned slot=max_tunnels;
-+  const Target target{{j.sa,j.sa[0]},type==SOCK_STREAM?6u:17u};
++  // Linux ping sockets also have SOCK_DGRAM type. Query their actual
++  // protocol before matching NECP, including for unconnected sendto.
++  int protocol=type==SOCK_STREAM?IPPROTO_TCP:IPPROTO_UDP;
++  if (type==SOCK_DGRAM) {
++    size=sizeof protocol;
++    if (getsockopt(fd,SOL_SOCKET,SO_PROTOCOL,&protocol,&size)) return errno;
++  }
++  const Target target{{j.sa,j.sa[0]},unsigned(protocol)};
 +  {
 +    shm::Hold guard(state->lock);
 +    unsigned scope_generation=scoped?pin->generation:0;
@@ -5531,9 +5580,7 @@ index 0000000..924f384
 +  if (datagram_send && type!=SOCK_DGRAM) return EOPNOTSUPP;
 +  if (type==SOCK_DGRAM) {
 +    if (!proxy && mtu<1280) return EOPNOTSUPP;
-+    int proto=0;size=sizeof proto;
-+    if (getsockopt(fd,SOL_SOCKET,SO_PROTOCOL,&proto,&size)) return errno;
-+    if (proto!=IPPROTO_UDP) return EPROTONOSUPPORT;
++    if (protocol!=IPPROTO_UDP) return EPROTONOSUPPORT;
 +    sockaddr_storage here{};size=sizeof here;
 +    if (getsockname(fd,reinterpret_cast<sockaddr*>(&here),&size)) return errno;
 +    if (int e=datagram_binding(here,dst.ss_family,j.binding)) return e;
@@ -6188,10 +6235,10 @@ index 0000000..10a929e
 +#endif
 diff --git a/kernel/usernet/table.h b/kernel/usernet/table.h
 new file mode 100644
-index 0000000..527e050
+index 0000000..16822b0
 --- /dev/null
 +++ b/kernel/usernet/table.h
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,205 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "policy.h"
@@ -6370,6 +6417,9 @@ index 0000000..527e050
 +        }
 +        if (d.action==Decision::divert) {
 +          if (d.transparent) {
++            // Ping has no TCP/UDP flow to offer. Keep evaluating terminal
++            // rules (including deny, required divert and tunnel routes).
++            if (proto==1 || proto==58) continue;
 +            auto bits=d.members() & ~(Decision::bit(own_group)|Decision::bit(declined));
 +            while (bits) {
 +              unsigned j=__builtin_ctz(bits);
@@ -7875,10 +7925,10 @@ index 0000000..eb2ac23
 +}
 diff --git a/tests/host/userquery.cpp b/tests/host/userquery.cpp
 new file mode 100644
-index 0000000..6237b69
+index 0000000..42ba2b7
 --- /dev/null
 +++ b/tests/host/userquery.cpp
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,430 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "runtime.h"
 +#include "completion.h"
@@ -8071,6 +8121,18 @@ index 0000000..6237b69
 +    auto& r=g.applied.slots[0].rule;
 +    r=Rule::decode(raw).value();
 +    Available live{};live.proxy_unit=3;live.order.add(3,1);live.order.add(4,2);
++    for (auto addr:{v4,v6}) {
++      addr[2]=addr[3]=0;
++      Target ping{addr,addr[1]==2?1u:58u};
++      auto path=[&]{return select_path(*t,routes,ping,caller,live);};
++      assert(path().policy==1 && !path().error);
++      g.applied.count=2;
++      auto& tail=g.applied.slots[1].rule;tail=r;tail.order++;
++      tail.result={Decision::drop,0};assert(path().error==EACCES);
++      tail.result={Decision::divert,3};assert(path().error==EPROTONOSUPPORT);
++      tail.result={Decision::tunnel,7};assert(path().error==ENETDOWN);
++      g.applied.count=1;
++    }
 +    for (unsigned proto:{6,17}) for (auto addr:{v4,v6}) {
 +      if (proto==17) {addr[2]=0;addr[3]=53;}
 +      const Target dst{addr,proto};
@@ -8299,10 +8361,10 @@ index 0000000..6237b69
 +}
 diff --git a/tests/host/userrelay.cpp b/tests/host/userrelay.cpp
 new file mode 100644
-index 0000000..f47cbc9
+index 0000000..db7371d
 --- /dev/null
 +++ b/tests/host/userrelay.cpp
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,513 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "relay.h"
 +#include "path_query.h"
@@ -8533,6 +8595,61 @@ index 0000000..f47cbc9
 +  assert(!binding.bound);
 +  binding.consider(42,100,binding.image);
 +  assert(binding.matches(42,100,binding.image));
++  // More than one receive window can be queued before the worker runs.
++  // Check byte order, delayed local reads, exact credit and trailing EOF.
++  {
++    int app[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,app));
++    int small=8192;
++    assert(!setsockopt(app[1],SOL_SOCKET,SO_SNDBUF,&small,sizeof small));
++    Packet dst{16,2,1,187,192,0,2,1,0,0,0,0,0,0,0,0};
++    assert(!relay.open(app[1],dst,true,false,&origin));
++    uint8_t scratch[8192];
++    assert(recv(control[1],scratch,sizeof scratch,MSG_DONTWAIT)>8);
++    auto key=be32(Bytes(scratch+4,4));
++    auto res=header(2,key);number(res,5,0);number(res,9,65536);
++    assert(write(control[1],res.data(),res.size())==ssize_t(res.size()));
++    relay.pump();
++    int status=-1;
++    assert(recv(app[0],&status,4,MSG_DONTWAIT)==4 && !status);
++    assert(recv(control[1],scratch,sizeof scratch,MSG_DONTWAIT)==17 && scratch[0]==2);
++    size_t sent=0,got=0,credited=0;
++    auto drain=[&]{
++      relay.pump();
++      for (;;) {
++        auto n=recv(app[0],scratch,sizeof scratch,MSG_DONTWAIT);
++        if(n<=0) break;
++        for(ssize_t i=0;i<n;i++) {assert(scratch[i]==uint8_t(got%251));++got;}
++      }
++      for (;;) {
++        auto n=recv(control[1],scratch,sizeof scratch,MSG_DONTWAIT);
++        if (n<0) break;
++        assert(n==17 && scratch[0]==5 && be32(Bytes(scratch+4,4))==key);
++        credited+=be32(Bytes(scratch+13,4));assert(credited<=sent);
++      }
++    };
++    for(unsigned round=0;round<49;++round) {
++      for(unsigned k=0;k<88;++k) {
++        auto packet=header(3,key);
++        for(int i=0;i<1536;++i) packet.push_back(uint8_t((sent+i)%251));
++        auto n=send(control[1],packet.data(),packet.size(),MSG_DONTWAIT);
++        if(n<0) {
++          assert(errno==EAGAIN || errno==ENOBUFS);
++          relay.pump();assert(relay.count()==1);
++          n=send(control[1],packet.data(),packet.size(),MSG_DONTWAIT);
++        }
++        assert(n==ssize_t(packet.size()));sent+=1536;
++      }
++      if (round==48) {relay.pump();break;} // CLOSE while bytes are still queued
++      for(int i=0;i<256 && (got!=sent || credited!=sent);i++)drain();
++      assert(got==sent && credited==sent);
++    }
++    auto end=header(4,key);number(end,5,0);number(end,7,2);
++    assert(write(control[1],end.data(),end.size())==ssize_t(end.size()));
++    for(int i=0;i<256 && (relay.count() || got!=sent);i++) drain();
++    assert(got==sent && !relay.count() && recv(app[0],scratch,1,MSG_DONTWAIT)==0);
++    close(app[0]);
++    printf("burst relay: %zu bytes verified with slow reader and exact credit\n",got);
++  }
 +  test_async(relay,control[1],origin);
 +  test_proxy_udp(relay,control[1],origin);
 +  {
