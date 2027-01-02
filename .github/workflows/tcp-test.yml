@@ -9,7 +9,7 @@ permissions:
   actions: read
 jobs:
   mac-input:
-    if: github.repository == 'skyfire1123/iDroid'
+    if: github.repository == 'skyfire1123/iDroid' && github.run_number != '23'
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -32,7 +32,10 @@ jobs:
           retention-days: 1
   test-apk:
     needs: mac-input
-    if: github.repository == 'skyfire1123/iDroid'
+    if: >-
+      !cancelled() && github.repository == 'skyfire1123/iDroid' &&
+      (needs.mac-input.result == 'success' ||
+       (github.run_number == '23' && needs.mac-input.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -74,9 +77,27 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 53134150730
       - uses: actions/download-artifact@v4
+        if: github.run_number != '23'
         with:
           name: mac-session-helper
           path: session
+      # One run only. Run 21 built the identical signed helper before Linux failed.
+      - uses: actions/download-artifact@v4
+        if: github.run_number == '23'
+        with:
+          name: mac-session-helper
+          path: session
+          github-token: ${{ github.token }}
+          run-id: 53234172803
+      - name: Verify pinned Mac helper and matching sources
+        if: github.run_number == '23'
+        run: |
+          set -eu
+          echo '6e6ff8ba7a6b13b229cd7d8045ba6691499351d8ffa74129a8e0070d6c4268e7  session/idroid-mac-input' | sha256sum -c -
+          echo 'c01fff29c3f7b50d6aa0cdfc9a70bef5e22bd488a7bf714deac3732de86cbca8  guest/panel/mac-input.c' | sha256sum -c -
+          echo 'bb69944ea84421324ae07d831a60a15efd7c7e0a6cfef9874180cfddc04c8c74  guest/panel/mac_input_io.h' | sha256sum -c -
+          echo '246d36c977b84a65ab091afa5afdf6395ff79c54f2ac36f8e7c8769c04e7956c  guest/panel/mac_display_memory.h' | sha256sum -c -
+          echo '4f27a1c074db44258d6951db411ab96a64066753f08227fb37efd42f10979985  tests/host/mac_display_memory.c' | sha256sum -c -
       - name: Verify pinned resources and build independent Android app
         run: |
           set -eu
